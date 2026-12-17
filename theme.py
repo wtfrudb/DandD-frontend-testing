@@ -52,6 +52,9 @@ QFrame#rowLine {{ background: {GOLD}; max-height: 1px; }}
 QLineEdit, QSpinBox {{ background: {BACKGROUND}; border: 1.5px solid #D6B777;
    border-radius: 6px; min-height: 32px; padding: 2px 10px; font-size: 17px; }}
 QLineEdit:focus, QSpinBox:focus {{ border: 2px solid {TEAL}; }}
+QPlainTextEdit {{ background: {BACKGROUND}; border: 1.5px solid #D6B777;
+   border-radius: 6px; padding: 8px 10px; font-size: 16px; }}
+QPlainTextEdit:focus {{ border: 2px solid {TEAL}; }}
 QCheckBox {{ spacing: 10px; font-size: 18px; }}
 QCheckBox::indicator {{ width: 19px; height: 19px; }}
 QCheckBox::indicator:checked {{ background: {TEAL}; border: 1px solid {TEAL}; border-radius: 3px; }}

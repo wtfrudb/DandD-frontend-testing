@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QScrollArea, QHBoxLayout,
     QVBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
     QCheckBox, QButtonGroup, QSizePolicy, QProgressBar, QInputDialog,
-    QMessageBox, QFileDialog, QSpacerItem
+    QMessageBox, QFileDialog, QSpacerItem, QPlainTextEdit
 )
 from api import ApiClient, ApiError
 from theme import (STYLE, ASSETS, BACKGROUND, GOLD, NAVY, RED, TEAL,
@@ -78,6 +78,49 @@ def horizontal_line():
     w.setObjectName('rowLine')
     w.setFixedHeight(1)
     return w
+
+
+def compact_description(text, metrics, max_width=195, max_lines=3):
+    """Display up to max_lines without relying on a fixed number of characters.
+
+    Words are wrapped using the label's actual font width; very long words
+    are wrapped character-by-character. An ellipsis indicates hidden text.
+    The original description remains available in the tooltip and edit form.
+    """
+    remaining = ' '.join(str(text or '').split())
+    if not remaining:
+        return ''
+    lines = []
+    while remaining and len(lines) < max_lines:
+        if metrics.horizontalAdvance(remaining) <= max_width:
+            lines.append(remaining)
+            remaining = ''
+            break
+
+        # Longest fragment that fits into one rendered line.
+        left, right, fit = 1, len(remaining), 0
+        while left <= right:
+            mid = (left + right) // 2
+            if metrics.horizontalAdvance(remaining[:mid]) <= max_width:
+                fit = mid
+                left = mid + 1
+            else:
+                right = mid - 1
+        fit = max(1, fit)
+
+        # Prefer word boundaries, but don't waste most of a line on a long word.
+        last_space = remaining.rfind(' ', 0, fit + 1)
+        cut = last_space if last_space >= max(1, fit // 2) else fit
+        fragment = remaining[:cut].rstrip()
+        lines.append(fragment)
+        remaining = remaining[cut:].lstrip()
+
+    if remaining and lines:
+        last = lines[-1]
+        while last and metrics.horizontalAdvance(last.rstrip() + '…') > max_width:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + '…'
+    return '\n'.join(lines)
 
 
 def avatar(width=150, height=150):
@@ -311,8 +354,8 @@ class MainWindow(QMainWindow):
         top.addWidget(button('＋ Создать', 'plain', self.create_form))
         layout.addLayout(top)
         grid = QGridLayout()
-        grid.setHorizontalSpacing(36)
-        grid.setVerticalSpacing(55)
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(24)
         grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         cards = [self.library_card(t, item) for t, item in self.library_items()]
         layout.addLayout(grid)
@@ -333,24 +376,70 @@ class MainWindow(QMainWindow):
         self.reflow_cards()
 
     def library_card(self, kind, data):
+        # No avatar: the API has no character image, so it only wastes space.
+        # A fixed-height card and a three-line preview prevent text overlap.
         box = QFrame()
         box.setObjectName('card')
         box.setProperty('name', data['name'])
-        box.setFixedWidth(201)
+        box.setFixedSize(225, 224)
         inside = QVBoxLayout(box)
-        inside.setContentsMargins(14, 14, 14, 12)
-        inside.setSpacing(7)
-        inside.addWidget(avatar(169, 160), alignment=Qt.AlignmentFlag.AlignCenter)
-        name = label(data['name'])
-        name.setStyleSheet('font-size: 20px; border: none;')
+        inside.setContentsMargins(14, 12, 14, 11)
+        inside.setSpacing(6)
+
+        full_name = str(data['name'])
+        name = label('', 'libraryCardName')
+        name.setStyleSheet(f'font-size: 19px; color: {NAVY}; border: none;')
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setFixedHeight(27)
+        name.ensurePolished()
+        name.setText(name.fontMetrics().elidedText(
+            full_name, Qt.TextElideMode.ElideRight, 195))
+        name.setToolTip(full_name)
         inside.addWidget(name)
+
         type_label = 'Персонаж' if kind == 'player' else 'NPC'
-        info = label(f"Мод: {int(data.get('initiative_modifier',0)):+d} · HP: {data.get('max_hp', 0)} · {type_label}", 'muted')
+        info_text = (f"Мод: {int(data.get('initiative_modifier', 0)):+d} · "
+                     f"HP: {data.get('max_hp', 0)} · {type_label}")
+        info = label('', 'muted')
         info.setStyleSheet(f'font-size: 12px; color: {MUTED}; border: none;')
+        info.setTextFormat(Qt.TextFormat.PlainText)
+        info.setFixedHeight(19)
+        info.ensurePolished()
+        info.setText(info.fontMetrics().elidedText(
+            info_text, Qt.TextElideMode.ElideRight, 195))
+        info.setToolTip(info_text)
         inside.addWidget(info)
+
+        heading = label('Описание', 'muted')
+        heading.setStyleSheet(f'font-size: 12px; color: {MUTED}; border: none;')
+        heading.setFixedHeight(18)
+        inside.addWidget(heading)
+
+        # Keep the exact original for the tooltip, including trailing spaces.
+        # Only the three-line preview is normalized by compact_description().
+        value = data.get('description')
+        full_description = str(value) if value is not None else ''
+        preview = label('', 'libraryDescriptionPreview')
+        preview.setTextFormat(Qt.TextFormat.PlainText)
+        preview.setStyleSheet(f'font-size: 13px; color: {MUTED}; border: none;')
+        preview.setFixedHeight(55)
+        preview.setWordWrap(False)  # compact_description inserts exact line breaks.
+        preview.ensurePolished()
+        preview.setText(compact_description(
+            full_description, preview.fontMetrics(), max_width=195, max_lines=3)
+            if full_description.strip() else 'Описание не добавлено')
+        preview.setToolTip(full_description)
+        inside.addWidget(preview, alignment=Qt.AlignmentFlag.AlignTop)
+
+        inside.addStretch(1)
         actions = QHBoxLayout()
-        edit = button('', 'plain', partial(self.open_edit, kind, data), 'pencil.png', 27)
-        delete = button('', 'plain', partial(self.delete_template, kind, data), 'trash.png', 28)
+        actions.setSpacing(8)
+        edit = button('', 'plain', partial(self.open_edit, kind, data), 'pencil.png', 25)
+        delete = button('', 'plain', partial(self.delete_template, kind, data), 'trash.png', 26)
+        edit.setFixedSize(38, 34)
+        delete.setFixedSize(38, 34)
+        edit.setToolTip(f'Редактировать: {full_name}')
+        delete.setToolTip(f'Удалить: {full_name}')
         actions.addWidget(edit)
         actions.addStretch()
         actions.addWidget(delete)
@@ -363,8 +452,8 @@ class MainWindow(QMainWindow):
         visible = [card for card in self._cards if self.library_filter.casefold() in card.property('name').casefold()]
         while self._grid.count():
             self._grid.takeAt(0)
-        width = max(210, self.scroll.viewport().width() - 110)
-        cols = max(1, min(5, width // 240))
+        width = max(225, self.scroll.viewport().width() - 110)
+        cols = max(1, min(5, (width + 24) // (225 + 24)))
         for i, card in enumerate(visible):
             self._grid.addWidget(card, i // cols, i % cols)
             card.show()
@@ -413,12 +502,22 @@ class MainWindow(QMainWindow):
         for row, (caption, field) in enumerate((('Имя', name), ('Модиф.', modifier), ('Макс. HP', hp)), 1):
             form.addWidget(label(caption), row, 0)
             form.addWidget(field, row, 1)
+        description = QPlainTextEdit()
+        description.setObjectName('characterDescription')
+        description.setPlaceholderText('Внешность, характер, история и другие особенности (необязательно)')
+        description.setPlainText(str(self.edit_obj.get('description') or '') if editing else '')
+        description.setMinimumHeight(100)
+        description.setMaximumHeight(150)
+        description.setTabChangesFocus(True)
+        form.addWidget(label('Описание'), 4, 0, alignment=Qt.AlignmentFlag.AlignTop)
+        form.addWidget(description, 4, 1)
         actions = QHBoxLayout()
         actions.addStretch()
         actions.addWidget(button('Отмена', 'outline', self._close_form))
         actions.addWidget(button('Сохранить' if editing else 'Создать', 'gold',
-                                 lambda: self.save_template(name.text(), modifier.value(), hp.value())))
-        form.addLayout(actions, 4, 1)
+                                 lambda: self.save_template(name.text(), modifier.value(), hp.value(),
+                                                            description.toPlainText())))
+        form.addLayout(actions, 5, 1)
         layout.addWidget(panel, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addStretch()
         self.show_page(page)
@@ -440,7 +539,7 @@ class MainWindow(QMainWindow):
         self.edit_obj = None
         self.render_library()
 
-    def save_template(self, name, modifier, hp):
+    def save_template(self, name, modifier, hp, description=''):
         name = name.strip()
         if not name:
             QMessageBox.information(self, 'Проверь ввод', 'Укажи имя персонажа.')
@@ -451,7 +550,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, 'Имя занято', 'Такое имя уже есть в библиотеке.')
             return
         kind = self.edit_type
-        payload = {'name': name, 'initiative_modifier': modifier, 'max_hp': hp}
+        payload = {'name': name, 'initiative_modifier': modifier, 'max_hp': hp,
+                   'description': description}
         old = self.edit_obj
 
         def save():
