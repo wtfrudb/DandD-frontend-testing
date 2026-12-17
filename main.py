@@ -350,7 +350,7 @@ class MainWindow(QMainWindow):
                 if term in item.get('name', '').casefold()]
 
     def render_library(self):
-        page, layout = page_column(margins=(48, 57, 45, 36), spacing=45)
+        page, layout = page_column(margins=(48, 57, 45, 36), spacing=35)
         top = QHBoxLayout()
         top.setSpacing(20)
         search = QLineEdit(self.library_filter)
@@ -361,26 +361,61 @@ class MainWindow(QMainWindow):
         top.addStretch()
         top.addWidget(button('＋ Создать', 'plain', self.create_form))
         layout.addLayout(top)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(24)
-        grid.setVerticalSpacing(24)
-        grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        cards = [self.library_card(t, item) for t, item in self.library_items()]
-        layout.addLayout(grid)
-        if not cards:
-            layout.addWidget(label('Пока нет персонажей. Нажми «Создать», чтобы добавить первого.',
-                                   'muted', True))
+
+        # Display character templates and bestiary NPCs in separate sections.
+        # Cards are created for ALL records, not only matches of the current
+        # search, so changing a search query can reveal previous hidden items.
+        card_groups = {
+            'player': [self.library_card('player', item) for item in self.characters],
+            'npc': [self.library_card('npc', item) for item in self.monsters],
+        }
+        sections = {}
+        grids = {}
+        empty_groups = {}
+        for kind, title in (('player', 'Персонажи'), ('npc', 'NPC')):
+            section = QWidget()
+            section.setObjectName(f'librarySection_{kind}')
+            section_layout = QVBoxLayout(section)
+            section_layout.setContentsMargins(0, 0, 0, 0)
+            section_layout.setSpacing(16)
+
+            heading = label(title, 'sectionTitle')
+            heading.setObjectName('librarySectionTitle')
+            section_layout.addWidget(heading)
+            section_layout.addWidget(horizontal_line())
+
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(24)
+            grid.setVerticalSpacing(24)
+            grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            section_layout.addLayout(grid)
+
+            empty_text = label(
+                'Пока нет персонажей.' if kind == 'player' else 'Пока нет NPC.',
+                'muted', True)
+            section_layout.addWidget(empty_text)
+            layout.addWidget(section)
+            sections[kind] = section
+            grids[kind] = grid
+            empty_groups[kind] = empty_text
+
+        no_results = label('По запросу ничего не найдено.', 'muted', True)
+        layout.addWidget(no_results)
         layout.addStretch(1)
+
         self.show_page(page)
-        self._grid = grid
-        self._cards = cards
+        self._grid = grids['player']  # compatibility with the resize handler
+        self._library_grids = grids
+        self._library_sections = sections
+        self._library_card_groups = card_groups
+        self._library_empty_groups = empty_groups
+        self._library_no_results = no_results
+        self._cards = card_groups['player'] + card_groups['npc']
         self.reflow_cards()
 
     def _search_library(self, text):
         self.library_filter = text
-        # Avoid changing the search widget while it is being edited.
-        for index, card in enumerate(self._cards):
-            card.setVisible(self.library_filter.casefold() in card.property('name').casefold())
+        # Reflow the existing cards without recreating the focused search box.
         self.reflow_cards()
 
     def library_card(self, kind, data):
@@ -455,19 +490,36 @@ class MainWindow(QMainWindow):
         return box
 
     def reflow_cards(self):
-        if not self._grid:
+        if not self._grid or not getattr(self, '_library_grids', None):
             return
-        visible = [card for card in self._cards if self.library_filter.casefold() in card.property('name').casefold()]
-        while self._grid.count():
-            self._grid.takeAt(0)
+        term = self.library_filter.strip().casefold()
         width = max(225, self.scroll.viewport().width() - 110)
         cols = max(1, min(5, (width + 24) // (225 + 24)))
-        for i, card in enumerate(visible):
-            self._grid.addWidget(card, i // cols, i % cols)
-            card.show()
-        for card in self._cards:
-            if card not in visible:
-                card.hide()
+        total_visible = 0
+
+        for kind in ('player', 'npc'):
+            grid = self._library_grids[kind]
+            cards = self._library_card_groups[kind]
+            matches = [card for card in cards
+                       if term in card.property('name').casefold()]
+            total_visible += len(matches)
+
+            # QGridLayout.takeAt removes positions but does not destroy cards.
+            while grid.count():
+                grid.takeAt(0)
+            for i, card in enumerate(matches):
+                grid.addWidget(card, i // cols, i % cols)
+                card.show()
+            for card in cards:
+                if card not in matches:
+                    card.hide()
+
+            # Empty sections remain labelled when the search is blank.
+            # While searching, hide sections with no matching entries.
+            self._library_empty_groups[kind].setVisible(not cards and not term)
+            self._library_sections[kind].setVisible(bool(matches) or not term)
+
+        self._library_no_results.setVisible(bool(term) and total_visible == 0)
 
     def create_form(self):
         self.edit_type = 'player'
