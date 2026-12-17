@@ -14,8 +14,8 @@ from PySide6.QtGui import QIcon, QPixmap, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QScrollArea, QHBoxLayout,
     QVBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
-    QCheckBox, QButtonGroup, QSizePolicy, QProgressBar, QInputDialog,
-    QMessageBox, QFileDialog, QSpacerItem, QPlainTextEdit
+    QCheckBox, QButtonGroup, QSizePolicy, QProgressBar, QDialog,
+    QAbstractSpinBox, QMessageBox, QFileDialog, QSpacerItem, QPlainTextEdit
 )
 from api import ApiClient, ApiError
 from theme import (STYLE, ASSETS, BACKGROUND, GOLD, NAVY, RED, TEAL,
@@ -66,6 +66,108 @@ def button(text, style='gold', on_click=None, image=None, size=22):
         obj.clicked.connect(on_click)
     return obj
 
+
+
+
+def refresh_stepper_buttons(spin):
+    """Sync +/- buttons after value changes, including signal-blocked updates."""
+    parent = spin.parentWidget()
+    if parent is None:
+        return
+    minus = parent.findChild(QPushButton, 'stepperMinus')
+    plus = parent.findChild(QPushButton, 'stepperPlus')
+    if minus is not None:
+        minus.setEnabled(spin.value() > spin.minimum())
+    if plus is not None:
+        plus.setEnabled(spin.value() < spin.maximum())
+
+
+def number_stepper(minimum=0, maximum=100, value=0, *, object_name='',
+                   suffix='', spin_width=78):
+    """Explicit, accessible +/- buttons; return (wrapper, live QSpinBox).
+
+    The QSpinBox remains a normal editable field, so keyboard entry,
+    validation and all existing valueChanged callbacks continue to work.
+    """
+    wrapper = QWidget()
+    wrapper.setObjectName('numericStepper')
+    row = QHBoxLayout(wrapper)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(5)
+    spin = QSpinBox(wrapper)
+    spin.setObjectName(object_name)
+    spin.setRange(minimum, maximum)
+    spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+    spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    spin.setFixedWidth(spin_width)
+    spin.setValue(value)
+    if suffix:
+        spin.setSuffix(suffix)
+    minus = button('−', 'stepperMinus', spin.stepDown)
+    plus = button('+', 'stepperPlus', spin.stepUp)
+    # QAbstractButton automatically repeats its clicked signal while held.
+    # A short click still changes the value by exactly one step.
+    for step_button in (minus, plus):
+        step_button.setAutoRepeat(True)
+        step_button.setAutoRepeatDelay(320)
+        step_button.setAutoRepeatInterval(90)
+    minus.setToolTip('Уменьшить значение')
+    plus.setToolTip('Увеличить значение')
+    minus.setAccessibleName('Уменьшить значение')
+    plus.setAccessibleName('Увеличить значение')
+    minus.setFixedSize(33, 36)
+    plus.setFixedSize(33, 36)
+    row.addWidget(minus)
+    row.addWidget(spin)
+    row.addWidget(plus)
+
+    spin.valueChanged.connect(lambda _value: refresh_stepper_buttons(spin))
+    refresh_stepper_buttons(spin)
+    return wrapper, spin
+
+
+def confirm_action(parent, title, message, action_text):
+    """Show a non-native, Russian-language confirmation dialog."""
+    dlg = QMessageBox(parent)
+    dlg.setObjectName('confirmationDialog')
+    dlg.setIcon(QMessageBox.Icon.Question)
+    dlg.setWindowTitle(title)
+    dlg.setText(message)
+    yes = dlg.addButton(action_text, QMessageBox.ButtonRole.AcceptRole)
+    no = dlg.addButton('Отмена', QMessageBox.ButtonRole.RejectRole)
+    yes.setObjectName('gold')
+    no.setObjectName('outline')
+    dlg.setDefaultButton(no)
+    dlg.exec()
+    return dlg.clickedButton() is yes
+
+
+class HpChangeDialog(QDialog):
+    """Readable, themed replacement for the native integer-input dialog."""
+    def __init__(self, parent, sign):
+        super().__init__(parent)
+        self.setObjectName('hpChangeDialog')
+        self.setWindowTitle('Исцеление' if sign > 0 else 'Урон')
+        self.setMinimumWidth(385)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(26, 24, 26, 24)
+        outer.setSpacing(18)
+        outer.addWidget(label('Исцеление' if sign > 0 else 'Нанести урон', 'sectionTitle'))
+        outer.addWidget(label('На сколько изменить HP?'))
+        field, self.amount = number_stepper(1, 100000, 1, object_name='hpAmount',
+                                            suffix=' HP', spin_width=105)
+        outer.addWidget(field, alignment=Qt.AlignmentFlag.AlignHCenter)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button('Отмена', 'outline', self.reject))
+        submit = button('Исцелить' if sign > 0 else 'Нанести урон',
+                        'teal' if sign > 0 else 'danger', self.accept)
+        submit.setAccessibleName('hpConfirm')
+        submit.setDefault(True)
+        actions.addWidget(submit)
+        outer.addLayout(actions)
+        self.amount.setFocus()
+        self.amount.selectAll()
 
 def spacer(height=0):
     w = QWidget()
@@ -253,6 +355,16 @@ class MainWindow(QMainWindow):
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         base.addWidget(self.scroll, 1)
+        # Block input while loading, but avoid globally disabling the library.
+        # Disabling the scroll area used to turn every styled +/- button gray
+        # twice during save + refresh, which looked like repeated flashing.
+        self._library_busy_shield = QWidget(self.scroll.viewport())
+        self._library_busy_shield.setObjectName('libraryBusyShield')
+        self._library_busy_shield.setAttribute(
+            Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._library_busy_shield.setAutoFillBackground(False)
+        self._library_busy_shield.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._library_busy_shield.hide()
         self._update_nav()
         self.render()
         self.refresh_data()
@@ -260,6 +372,8 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.sidebar.setFixedWidth(max(170, min(275, round(self.width() * 0.208))))
+        if self._library_busy_shield.isVisible():
+            self._library_busy_shield.setGeometry(self.scroll.viewport().rect())
         if self.tab == 'library' and self._grid:
             QTimer.singleShot(0, self.reflow_cards)
 
@@ -267,7 +381,20 @@ class MainWindow(QMainWindow):
         if self._busy:
             return
         self._busy = True
-        self.scroll.setEnabled(False)
+        # During library save/delete we used to disable the *whole* QScrollArea
+        # for the write and again for refresh_data(). Qt then repainted every
+        # +/- button using :disabled styles, producing visible flicker.
+        # Instead, cover the viewport with an invisible mouse/keyboard shield:
+        # inputs are still blocked, but their visual state does not change.
+        library_request = self.tab == 'library'
+        if library_request:
+            shield = self._library_busy_shield
+            shield.setGeometry(self.scroll.viewport().rect())
+            shield.raise_()
+            shield.show()
+            shield.setFocus()
+        else:
+            self.scroll.setEnabled(False)
         self.connection.setText('⏳ Выполняется запрос…')
         worker = Worker(work)
         self._workers.add(worker)
@@ -277,7 +404,10 @@ class MainWindow(QMainWindow):
         def finish():
             self._workers.discard(worker)
             self._busy = False
-            self.scroll.setEnabled(True)
+            if library_request:
+                self._library_busy_shield.hide()
+            else:
+                self.scroll.setEnabled(True)
             self.connection.setText('● API: подключено' if not self._load_failed else '○ API: нет соединения')
         worker.signals.completed.connect(finish)
         self.pool.start(worker)
@@ -555,13 +685,14 @@ class MainWindow(QMainWindow):
         form.addLayout(kind_row, 0, 1)
         name = QLineEdit(self.edit_obj.get('name', '') if editing else '')
         name.setMaxLength(100)
-        modifier = QSpinBox()
-        modifier.setRange(-99, 99)
-        modifier.setValue(int(self.edit_obj.get('initiative_modifier', 0)) if editing else 0)
-        hp = QSpinBox()
-        hp.setRange(1, 100000)
-        hp.setValue(int(self.edit_obj.get('max_hp', 20)) if editing else 20)
-        for row, (caption, field) in enumerate((('Имя', name), ('Модиф.', modifier), ('Макс. HP', hp)), 1):
+        modifier_field, modifier = number_stepper(
+            -99, 99, int(self.edit_obj.get('initiative_modifier', 0)) if editing else 0,
+            object_name='modifierInput', spin_width=78)
+        hp_field, hp = number_stepper(
+            1, 100000, int(self.edit_obj.get('max_hp', 20)) if editing else 20,
+            object_name='maxHpInput', spin_width=96)
+        for row, (caption, field) in enumerate((('Имя', name), ('Модиф.', modifier_field),
+                                                ('Макс. HP', hp_field)), 1):
             form.addWidget(label(caption), row, 0)
             form.addWidget(field, row, 1)
         description = QPlainTextEdit()
@@ -631,9 +762,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(30, self.refresh_data)
 
     def delete_template(self, kind, data):
-        if QMessageBox.question(self, 'Удалить персонажа', f"Удалить «{data['name']}» из библиотеки?",
-                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        if not confirm_action(self, 'Удалить персонажа',
+                              f"Удалить «{data['name']}» из библиотеки?", 'Удалить'):
             return
         def work():
             return (self.api.delete_character(data['id']) if kind == 'player'
@@ -827,6 +957,7 @@ class MainWindow(QMainWindow):
                     spin.blockSignals(True)
                     spin.setValue(value)
                     spin.blockSignals(False)
+                    refresh_stepper_buttons(spin)
         else:
             check = self._selection_player_checks.get(key)
             if check is not None and check.isChecked() != checked:
@@ -917,16 +1048,13 @@ class MainWindow(QMainWindow):
             col.addWidget(sub)
             r.addLayout(col, 1)
             if kind == 'npc':
-                quantity = QSpinBox()
-                quantity.setObjectName('npcQuantity')
-                quantity.setRange(0, 99)
-                quantity.setSuffix(' шт.')
+                quantity_field, quantity = number_stepper(
+                    0, 99, self.npc_counts.get(key, 1) if key in self.selected else 0,
+                    object_name='npcQuantity', suffix=' шт.', spin_width=79)
                 quantity.setToolTip('Количество одинаковых NPC в этом бою. 0 — не выбран.')
-                quantity.setValue(self.npc_counts.get(key, 1) if key in self.selected else 0)
-                quantity.setFixedWidth(103)
                 quantity.valueChanged.connect(partial(self._npc_quantity_changed, key))
                 self._selection_npc_spins[key] = quantity
-                r.addWidget(quantity)
+                r.addWidget(quantity_field)
             choices.addWidget(row)
             row.setProperty('name', item['name'])
         if not choices.count():
@@ -1018,13 +1146,11 @@ class MainWindow(QMainWindow):
             display_name = item['name'] + (f' × {quantity}' if kind == 'npc' and quantity > 1 else '')
             grid.addWidget(label(display_name), index, 0)
             if kind == 'player':
-                spin = QSpinBox()
-                spin.setRange(1, 20)
-                spin.setValue(self.rolls.get(key, 10))
-                spin.setFixedWidth(112)
+                spin_field, spin = number_stepper(
+                    1, 20, self.rolls.get(key, 10), object_name='initiativeD20', spin_width=67)
                 spin.valueChanged.connect(partial(self._player_roll_changed, key))
                 dice = button('', 'plain', partial(self._random_roll, spin), 'dice.png', 31)
-                grid.addWidget(spin, index, 1)
+                grid.addWidget(spin_field, index, 1)
                 grid.addWidget(dice, index, 2)
             else:
                 grid.addWidget(label('Авто (d20)'), index, 1)
@@ -1219,11 +1345,11 @@ class MainWindow(QMainWindow):
                 if member.get('is_npc'):
                     grid.addWidget(label('Авто d20'), row, 2)
                 else:
-                    spin = QSpinBox()
-                    spin.setRange(1, 20)
-                    spin.setValue(self.tie_rolls.get(member['id'], 10))
+                    spin_field, spin = number_stepper(
+                        1, 20, self.tie_rolls.get(member['id'], 10),
+                        object_name='tieD20', spin_width=67)
                     spin.valueChanged.connect(partial(self._store_tie_roll, member['id']))
-                    grid.addWidget(spin, row, 2)
+                    grid.addWidget(spin_field, row, 2)
                     grid.addWidget(button('', 'plain', partial(self._random_roll, spin), 'dice.png', 30), row, 3)
                 grid.addWidget(horizontal_line(), row + 1, 0, 1, 4)
             layout.addLayout(grid)
@@ -1369,9 +1495,9 @@ class MainWindow(QMainWindow):
     def change_hp(self, combatant_id, sign):
         if not self.current:
             return
-        value, ok = QInputDialog.getInt(self, 'Исцеление' if sign > 0 else 'Урон',
-                                        'На сколько изменить HP?', 1, 1, 100000, 1)
-        if ok:
+        dialog = HpChangeDialog(self, sign)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            value = dialog.amount.value()
             encounter_id = self.current['id']
             self.perform(lambda: self.api.update_hp(encounter_id, combatant_id, value * sign),
                          self._accept_encounter)
@@ -1385,11 +1511,8 @@ class MainWindow(QMainWindow):
     def finish_battle(self):
         if not self.current:
             return
-        answer = QMessageBox.question(
-            self, 'Завершить бой', 'Завершить сражение и сохранить его в историю?',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if answer == QMessageBox.StandardButton.Yes:
+        if confirm_action(self, 'Завершить бой',
+                          'Завершить сражение и сохранить его в историю?', 'Завершить бой'):
             eid = self.current['id']
             self.perform(lambda: self.api.finish_encounter(eid), self._accept_encounter)
 

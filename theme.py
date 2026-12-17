@@ -61,5 +61,24 @@ QCheckBox::indicator:checked {{ background: {TEAL}; border: 1px solid {TEAL}; bo
 QCheckBox::indicator:unchecked {{ border: 1.5px solid {TEAL}; border-radius: 3px; }}
 QProgressBar {{ border: none; background: #D7DEE3; border-radius: 7px; height: 13px; text-align: center; }}
 QProgressBar::chunk {{ background: {TEAL}; border-radius: 7px; }}
-QMessageBox {{ background: {BACKGROUND}; }}
+QDialog, QInputDialog, QMessageBox {{ background: {BACKGROUND}; color: {NAVY}; }}
+QDialog QLabel, QMessageBox QLabel {{ color: {NAVY}; background: transparent; font-size: 16px; }}
+QDialog QPushButton#outline, QDialog QPushButton#danger,
+QDialog QPushButton#teal, QMessageBox QPushButton {{ min-height: 31px; min-width: 80px; }}
+QPushButton#stepperMinus, QPushButton#stepperPlus {{
+   background: #FAF4E8; color: {NAVY}; border: 1.5px solid #D6B777;
+   border-radius: 6px; padding: 0; font-family: Arial, sans-serif;
+   font-size: 22px; font-weight: bold;
+}}
+QPushButton#stepperMinus:hover, QPushButton#stepperPlus:hover {{
+   background: #E8D7B6; border-color: {DARK_GOLD};
+}}
+QPushButton#stepperMinus:disabled, QPushButton#stepperPlus:disabled {{
+   background: #E1E3E6; color: #899199; border-color: #D4D8DC;
+}}
+QSpinBox#npcQuantity, QSpinBox#initiativeD20, QSpinBox#tieD20,
+QSpinBox#modifierInput, QSpinBox#maxHpInput, QSpinBox#hpAmount {{
+   padding: 2px 3px;
+}}
+
 '''
