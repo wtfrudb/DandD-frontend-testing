@@ -6,7 +6,7 @@ import argparse
 import json
 import random
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, QSize, Signal
@@ -274,6 +274,28 @@ def format_date(raw):
         return datetime.fromisoformat(raw.replace('Z', '+00:00')).strftime('%d.%m.%Y')
     except ValueError:
         return raw[:10]
+
+
+def format_history_datetime(raw, *, local_tz=None):
+    """Show Backend UTC timestamps as the computer's local date AND time.
+
+    SQLite can return a naive ISO timestamp even when the SQLAlchemy model
+    requests timezone-aware DateTime. In this application such timestamps are
+    stored in UTC (SQLite CURRENT_TIMESTAMP / datetime.now(timezone.utc)).
+    Treating naive timestamps as local time would shift dates near midnight.
+
+    local_tz is injectable for deterministic tests; None uses the OS timezone.
+    """
+    if raw is None or raw == '':
+        return '—'
+    try:
+        instant = (raw if isinstance(raw, datetime)
+                   else datetime.fromisoformat(str(raw).strip().replace('Z', '+00:00')))
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        return instant.astimezone(local_tz).strftime('%d.%m.%Y %H:%M')
+    except (TypeError, ValueError, OverflowError):
+        return '—'
 
 
 def sort_combatants(encounter):
@@ -792,7 +814,8 @@ class MainWindow(QMainWindow):
             row.addWidget(QLabel('⚔'), 0)
             description = QVBoxLayout()
             description.addWidget(label(e['title']))
-            description.addWidget(label(format_date(e.get('finished_at')), 'muted'))
+            description.addWidget(label(f"Создан: {format_history_datetime(e.get('created_at'))}", 'muted'))
+            description.addWidget(label(f"Завершён: {format_history_datetime(e.get('finished_at'))}", 'muted'))
             row.addLayout(description, 1)
             row.addWidget(label(f"Раундов: {e.get('current_round',1)}", 'muted'))
             row.addWidget(button('➜', 'plain', partial(self.open_history, e['id'])))
@@ -823,7 +846,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(header('История', lambda: self._back_history(),
                                 button('Экспорт JSON', 'outline', partial(self.export_history, e['id']))))
         layout.addWidget(label('⚔  ' + e['title'], 'sectionTitle'))
-        layout.addWidget(label(f"Дата: {format_date(e.get('finished_at'))}    ·    Раундов: {e.get('current_round', 1)}", 'muted'))
+        layout.addWidget(label(f"Создан: {format_history_datetime(e.get('created_at'))}", 'muted'))
+        layout.addWidget(label(f"Завершён: {format_history_datetime(e.get('finished_at'))}    ·    Раундов: {e.get('current_round', 1)}", 'muted'))
         columns = QHBoxLayout()
         columns.setSpacing(35)
         card = QFrame()
