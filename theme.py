@@ -81,4 +81,152 @@ QSpinBox#modifierInput, QSpinBox#maxHpInput, QSpinBox#hpAmount {{
    padding: 2px 3px;
 }}
 
+
+/* Combat: subtle cards instead of horizontal rules, and a fixed action bar. */
+QWidget#contentHost {{ background: {BACKGROUND}; }}
+QFrame#combatFooter {{
+    background: #F7F9FA;
+    border-top: 1px solid #D7DDE2;
+}}
+QFrame#combatFooter QPushButton {{ min-height: 34px; }}
+QLabel#combatFooterStatus {{ font-size: 15px; color: {MUTED}; }}
+QFrame#combatQuickActions {{
+    background: #FFFFFF; border: 1px solid #D7DDE2; border-radius: 9px;
+}}
+QLabel#quickCombatantName {{ font-size: 18px; font-weight: bold; color: {NAVY}; }}
+QLabel#quickCombatantHP {{ font-size: 17px; color: {NAVY}; }}
+QFrame#combatQuickActions QPushButton {{ min-width: 70px; min-height: 34px; }}
+QLabel#combatRoundBadge {{
+    background: #FCF4E3; border: 1px solid {GOLD};
+    border-radius: 7px; padding: 6px 14px; font-size: 16px;
+}}
+QFrame#combatRoster, QFrame#combatDetail {{
+    background: #FCFDFE; border: 1px solid #D9DFE5;
+    border-radius: 11px;
+}}
+QFrame#combatantRow {{ border-radius: 8px; }}
+QLabel#combatInitiative {{ font-weight: bold; }}
+QLabel#combatRowHP {{ font-size: 16px; }}
+QLabel#combatDetailHP {{ font-size: 29px; }}
+QDialog#finishBattleDialog {{ background: #FCFDFE; }}
+QDialog#finishBattleDialog QLabel {{ color: {NAVY}; }}
+QDialog#finishBattleDialog QPushButton {{ min-height: 36px; }}
+'''
+
+# Compact participant selection and initiative tie cards.
+STYLE += f'''
+QFrame#selectionAvailablePanel, QFrame#selectionSummaryPanel, QFrame#tieGroupCard {{
+    background: #FCFDFE; border: 1px solid #D9DFE5; border-radius: 11px;
+}}
+QFrame#selectionItem, QFrame#selectionSummaryItem, QFrame#tieMemberRow {{
+    background: #F7F9FA; border: 1px solid #E1E5EA; border-radius: 8px;
+}}
+QLabel#selectionGroupTitle {{ color: {NAVY}; font-size: 19px; font-weight: bold; }}
+QLabel#selectionItemName, QLabel#tieMemberName {{ color: {NAVY}; font-size: 17px; }}
+QLabel#tieGroupCount {{ font-size: 15px; color: {MUTED}; }}
+QLabel#tieAutoBadge {{
+    color: #207A75; background: #E5F4F1; border-radius: 7px;
+    padding: 6px 12px; font-size: 14px;
+}}
+QFrame#selectionSummaryItem QPushButton#plain {{ font-size: 20px; }}
+'''
+
+
+# Named buttons must keep their intended visual style even after their objectName
+# is set for UI tests. Qt selectors match the current objectName, not the name
+# that button(..., 'gold'/'outline'/'danger') had at creation time.
+STYLE += f'''
+QDialog#finishBattleDialog {{ background: {BACKGROUND}; }}
+QFrame#finishDialogPanel {{
+    background: #FCFDFE; border: 1.5px solid {GOLD}; border-radius: 12px;
+}}
+QLabel#finishDialogTitle {{ color: {NAVY}; font-size: 23px; font-weight: bold; }}
+QLabel#finishDialogHint {{ color: {MUTED}; font-size: 16px; }}
+QLabel#finishDialogMark {{
+    color: #A54B53; background: #F7E5E5; border-radius: 19px;
+    font-size: 23px; font-weight: bold;
+}}
+QPushButton#finishConfirm {{
+    background: #E5A5A9; color: #853E48; border: 1.5px solid {RED};
+    border-radius: 7px; padding: 8px 17px; font-size: 18px; min-height: 34px;
+}}
+QPushButton#finishConfirm:hover {{ background: #F3BDC1; }}
+QPushButton#finishCancel {{
+    background: #FFFFFF; color: {NAVY}; border: 1.5px solid {GOLD};
+    border-radius: 7px; padding: 8px 17px; font-size: 18px; min-height: 34px;
+}}
+QPushButton#finishCancel:hover {{ background: #F6E9CE; }}
+QPushButton#finishedToHistory, QPushButton#resolveTiesButton,
+QPushButton#tieResultsContinue {{
+    background: #E1BC72; color: {NAVY}; border: 1px solid {GOLD};
+    border-radius: 7px; padding: 8px 16px; font-size: 19px; min-height: 35px;
+}}
+QPushButton#finishedToHistory:hover, QPushButton#resolveTiesButton:hover,
+QPushButton#tieResultsContinue:hover {{ background: #E9C985; }}
+QPushButton#finishedNewBattle {{
+    background: transparent; color: {NAVY}; border: 1.5px solid {GOLD};
+    border-radius: 7px; padding: 8px 16px; font-size: 19px; min-height: 35px;
+}}
+QPushButton#finishedNewBattle:hover {{ background: #F6E9CE; }}
+QLabel#tieResultRoll {{ color: {NAVY}; font-size: 17px; font-weight: bold; }}
+QLabel#tieResultOrder {{ color: #207A75; font-size: 16px; }}
+QLabel#tieRepeatBadge {{
+    background: #FFF2DE; color: #A36A25; border-radius: 6px;
+    font-size: 14px; padding: 4px 7px;
+}}
+QLabel#tieRollsMissingNotice {{ color: #AD4851; font-size: 16px; }}
+'''
+
+# Additional, consistently branded lifecycle controls.
+STYLE += f'''
+QDialog#activeBattleChoiceDialog, QDialog#destructiveActionDialog {{
+    background: {BACKGROUND}; color: {NAVY};
+}}
+QDialog#activeBattleChoiceDialog QLabel, QDialog#destructiveActionDialog QLabel {{
+    color: {NAVY}; font-size: 16px;
+}}
+QPushButton#activeContinueBattle {{
+    background: #E1BC72; color: {NAVY}; border: 1.5px solid {GOLD};
+    border-radius: 7px; padding: 8px 14px; min-height: 36px; font-size: 18px;
+}}
+QPushButton#activeDiscardBattle, QPushButton#destructiveConfirm {{
+    background: #E5A5A9; color: #853E48; border: 1.5px solid {RED};
+    border-radius: 7px; padding: 8px 14px; min-height: 36px; font-size: 17px;
+}}
+QPushButton#activeCancelNew, QPushButton#destructiveCancel {{
+    background: #FFFFFF; color: {NAVY}; border: 1.5px solid {GOLD};
+    border-radius: 7px; padding: 8px 14px; min-height: 36px; font-size: 17px;
+}}
+QPushButton#deleteHistoryBattle, QPushButton#deleteHistoryBattleDetails,
+QPushButton#clearHistoryButton {{
+    background: transparent; color: #8C4650; border: 1.5px solid {RED};
+    border-radius: 6px; padding: 6px 12px; font-size: 15px;
+}}
+QPushButton#removeBattleParticipant {{
+    background: transparent; color: #9E555A; border: 1px solid transparent;
+    border-radius: 6px; font-size: 24px; padding: 0;
+}}
+QPushButton#removeBattleParticipant:hover {{
+    background: #F7E5E5; border-color: {RED}; color: #873941;
+}}
+'''
+
+
+# Home buttons keep custom IDs for navigation tests, so style by those IDs.
+# The first action is gold; the optional resume action is outlined, matching
+# the two clearly visible buttons on the original completed-battle screen.
+STYLE += f'''
+QPushButton#battleHomeStart {{
+    background: #E1BC72; color: {NAVY}; border: 1px solid {GOLD};
+    border-radius: 7px; padding: 8px 16px; font-size: 19px; min-height: 35px;
+}}
+QPushButton#battleHomeStart:hover {{ background: #E9C985; }}
+QPushButton#battleHomeResume {{
+    background: transparent; color: {NAVY}; border: 1.5px solid {GOLD};
+    border-radius: 7px; padding: 8px 16px; font-size: 19px; min-height: 35px;
+}}
+QPushButton#battleHomeResume:hover {{ background: #F6E9CE; }}
+QPushButton#battleHomeStart:focus, QPushButton#battleHomeResume:focus {{
+    border: 2px solid {TEAL};
+}}
 '''

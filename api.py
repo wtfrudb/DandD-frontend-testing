@@ -106,5 +106,14 @@ class ApiClient:
         return self._request('PATCH', f'/encounters/{encounter_id}/status',
                              {'status': 'completed'})
 
+    def remove_combatant(self, encounter_id: str, combatant_id: str) -> None:
+        self._request('DELETE', f'/encounters/{encounter_id}/combatants/{combatant_id}')
+
+    def delete_encounter(self, encounter_id: str) -> None:
+        self._request('DELETE', f'/encounters/{encounter_id}')
+
+    def clear_history(self) -> dict:
+        return self._request('DELETE', '/encounters/history')
+
     def export_encounter(self, encounter_id: str) -> dict:
         return self._request('GET', f'/encounters/{encounter_id}/export')

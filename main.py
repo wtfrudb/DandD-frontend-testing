@@ -128,6 +128,8 @@ def number_stepper(minimum=0, maximum=100, value=0, *, object_name='',
 
 def confirm_action(parent, title, message, action_text):
     """Show a non-native, Russian-language confirmation dialog."""
+    if action_text == 'Завершить бой':
+        return FinishBattleDialog(parent).exec() == QDialog.DialogCode.Accepted
     dlg = QMessageBox(parent)
     dlg.setObjectName('confirmationDialog')
     dlg.setIcon(QMessageBox.Icon.Question)
@@ -140,6 +142,135 @@ def confirm_action(parent, title, message, action_text):
     dlg.setDefaultButton(no)
     dlg.exec()
     return dlg.clickedButton() is yes
+
+
+class FinishBattleDialog(QDialog):
+    """Branded, explicit confirmation before completing a battle."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName('finishBattleDialog')
+        self.setWindowTitle('Завершить бой')
+        self.setMinimumWidth(440)
+        self.setModal(True)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(15, 15, 15, 15)
+        outer.setSpacing(0)
+
+        panel = QFrame()
+        panel.setObjectName('finishDialogPanel')
+        content = QVBoxLayout(panel)
+        content.setContentsMargins(25, 22, 25, 22)
+        content.setSpacing(13)
+
+        top = QHBoxLayout()
+        mark = label('!', 'finishDialogMark')
+        mark.setObjectName('finishDialogMark')
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setFixedSize(38, 38)
+        top.addWidget(mark)
+        title = label('Завершить сражение?', 'sectionTitle')
+        title.setObjectName('finishDialogTitle')
+        top.addWidget(title, 1)
+        content.addLayout(top)
+
+        hint = label('Текущий бой будет завершён и сохранён в историю. '
+                     'Вернуться к его ходам после завершения нельзя.', 'muted', True)
+        hint.setObjectName('finishDialogHint')
+        content.addWidget(hint)
+        content.addSpacing(8)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(12)
+        actions.addStretch()
+        cancel = button('Отмена', 'outline', self.reject)
+        cancel.setObjectName('finishCancel')
+        actions.addWidget(cancel)
+        confirm = button('Завершить бой', 'danger', self.accept)
+        confirm.setObjectName('finishConfirm')
+        actions.addWidget(confirm)
+        content.addLayout(actions)
+        outer.addWidget(panel)
+        cancel.setDefault(True)
+        cancel.setFocus()
+
+
+class ActiveBattleChoiceDialog(QDialog):
+    """Explicit decision before replacing a stored, unfinished encounter."""
+
+    def __init__(self, parent, encounter):
+        super().__init__(parent)
+        self.setObjectName('activeBattleChoiceDialog')
+        self.setWindowTitle('Незавершённый бой')
+        self.setMinimumWidth(495)
+        self.choice = None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        panel = QFrame()
+        panel.setObjectName('finishDialogPanel')
+        inner = QVBoxLayout(panel)
+        inner.setContentsMargins(25, 23, 25, 22)
+        inner.setSpacing(14)
+        inner.addWidget(label('Уже есть незавершённый бой', 'sectionTitle'))
+        title = str(encounter.get('title') or 'Без названия')
+        inner.addWidget(label(title, 'muted', True))
+        info = label('Можно продолжить текущий бой. Если начать новый, '
+                     'незавершённый бой будет безвозвратно удалён '
+                     'и не попадёт в историю.', 'muted', True)
+        inner.addWidget(info)
+        inner.addSpacing(8)
+        resume = button('Продолжить бой', 'gold', lambda: self.choose('continue'))
+        resume.setObjectName('activeContinueBattle')
+        inner.addWidget(resume)
+        discard = button('Удалить текущий и начать новый', 'danger',
+                         lambda: self.choose('discard'))
+        discard.setObjectName('activeDiscardBattle')
+        inner.addWidget(discard)
+        cancel = button('Назад', 'outline', self.reject)
+        cancel.setObjectName('activeCancelNew')
+        inner.addWidget(cancel)
+        outer.addWidget(panel)
+        resume.setDefault(True)
+
+    def choose(self, result):
+        self.choice = result
+        self.accept()
+
+
+class DestructiveActionDialog(QDialog):
+    """Branded Russian confirmation for removing battle/history entries."""
+
+    def __init__(self, parent, title, message, action_text):
+        super().__init__(parent)
+        self.setObjectName('destructiveActionDialog')
+        self.setWindowTitle(title)
+        self.setMinimumWidth(450)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        panel = QFrame()
+        panel.setObjectName('finishDialogPanel')
+        inner = QVBoxLayout(panel)
+        inner.setContentsMargins(24, 21, 24, 21)
+        inner.setSpacing(14)
+        inner.addWidget(label(title, 'sectionTitle'))
+        inner.addWidget(label(message, 'muted', True))
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = button('Отмена', 'outline', self.reject)
+        cancel.setObjectName('destructiveCancel')
+        actions.addWidget(cancel)
+        confirm = button(action_text, 'danger', self.accept)
+        confirm.setObjectName('destructiveConfirm')
+        actions.addWidget(confirm)
+        inner.addLayout(actions)
+        outer.addWidget(panel)
+        cancel.setDefault(True)
+        cancel.setFocus()
+
+
+def destructive_confirm(parent, title, message, action_text):
+    return DestructiveActionDialog(parent, title, message, action_text).exec() == QDialog.DialogCode.Accepted
 
 
 class HpChangeDialog(QDialog):
@@ -326,6 +457,7 @@ class MainWindow(QMainWindow):
         self._selection_next_button = None
         self.rolls = {}
         self.tie_rolls = {}
+        self.tie_result_groups = []
         self.focus_id = None
         self.battle_stage = 'home'
         self.tab = 'library'
@@ -373,10 +505,66 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.connection)
         base.addWidget(self.sidebar)
 
+        # Dedicated content column: the battle actions live below the scroll
+        # viewport, so they remain reachable with dozens of combatants.
+        self.content_host = QWidget()
+        self.content_host.setObjectName('contentHost')
+        content_layout = QVBoxLayout(self.content_host)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        base.addWidget(self.scroll, 1)
+        content_layout.addWidget(self.scroll, 1)
+
+        self.combat_footer = QFrame()
+        self.combat_footer.setObjectName('combatFooter')
+        footer_layout = QVBoxLayout(self.combat_footer)
+        footer_layout.setContentsMargins(26, 9, 26, 10)
+        footer_layout.setSpacing(8)
+
+        # All combat interaction is reachable without scrolling to the details
+        # card.  The focus id is looked up *when the button is clicked*, so a
+        # newly selected combatant is always the target of an HP change.
+        self.combat_quick = QFrame()
+        self.combat_quick.setObjectName('combatQuickActions')
+        quick_row = QHBoxLayout(self.combat_quick)
+        quick_row.setContentsMargins(12, 5, 12, 5)
+        quick_row.setSpacing(12)
+        self.combat_quick_name = label('', 'sectionTitle')
+        self.combat_quick_name.setObjectName('quickCombatantName')
+        self.combat_quick_name.setMaximumWidth(250)
+        quick_row.addWidget(self.combat_quick_name, 1)
+        self.combat_quick_hp = label('', 'sectionTitle')
+        self.combat_quick_hp.setObjectName('quickCombatantHP')
+        self.combat_quick_hp.setMinimumWidth(75)
+        quick_row.addWidget(self.combat_quick_hp)
+        self.combat_quick_damage = button('−HP', 'danger',
+                                          lambda: self.change_hp(self.focus_id, -1))
+        self.combat_quick_damage.setObjectName('quickDamage')
+        quick_row.addWidget(self.combat_quick_damage)
+        self.combat_quick_heal = button('+HP', 'teal',
+                                        lambda: self.change_hp(self.focus_id, 1))
+        self.combat_quick_heal.setObjectName('quickHeal')
+        quick_row.addWidget(self.combat_quick_heal)
+        footer_layout.addWidget(self.combat_quick)
+
+        footer_buttons = QHBoxLayout()
+        footer_buttons.setSpacing(12)
+        self.combat_footer_status = label('', 'muted')
+        self.combat_footer_status.setObjectName('combatFooterStatus')
+        footer_buttons.addWidget(self.combat_footer_status)
+        footer_buttons.addStretch(1)
+        self.combat_finish_button = button('Завершить бой', 'dangerOutline', self.finish_battle)
+        self.combat_finish_button.setObjectName('finishBattleButton')
+        footer_buttons.addWidget(self.combat_finish_button)
+        self.combat_next_button = button('Следующий ход  →', 'gold', self.next_turn)
+        self.combat_next_button.setObjectName('nextTurnButton')
+        footer_buttons.addWidget(self.combat_next_button)
+        footer_layout.addLayout(footer_buttons)
+        content_layout.addWidget(self.combat_footer)
+        self.combat_footer.hide()
+        base.addWidget(self.content_host, 1)
         # Block input while loading, but avoid globally disabling the library.
         # Disabling the scroll area used to turn every styled +/- button gray
         # twice during save + refresh, which looked like repeated flashing.
@@ -455,6 +643,13 @@ class MainWindow(QMainWindow):
     def show_tab(self, name):
         if self._busy:
             return
+        # The completion screen is a one-time result, not a persistent battle
+        # page.  Show it immediately after finishing, but after leaving it
+        # return to the ordinary start page when the Battle tab is opened.
+        if self.tab == 'battle' and self.battle_stage == 'finished':
+            self.battle_stage = 'home'
+            self.current = None
+            self.focus_id = None
         self.tab = name
         self.edit_type = None
         self.edit_obj = None
@@ -472,11 +667,23 @@ class MainWindow(QMainWindow):
             obj.style().unpolish(obj)
             obj.style().polish(obj)
 
-    def show_page(self, content):
+    def show_page(self, content, *, preserve_scroll=False):
         self._grid = None
         self._cards = []
+        previous_scroll = self.scroll.verticalScrollBar().value() if preserve_scroll else 0
+        self.combat_footer.hide()
         self.scroll.setWidget(content)
-        self.scroll.verticalScrollBar().setValue(0)
+        if preserve_scroll:
+            # setWidget() can recalculate page size on the next Qt layout pass.
+            # Restore again after layout, but only if this page is still current.
+            def restore_scroll():
+                if self.scroll.widget() is content:
+                    bar = self.scroll.verticalScrollBar()
+                    bar.setValue(min(previous_scroll, bar.maximum()))
+            restore_scroll()
+            QTimer.singleShot(0, restore_scroll)
+        else:
+            self.scroll.verticalScrollBar().setValue(0)
 
     def render(self):
         if self.tab == 'library':
@@ -491,6 +698,7 @@ class MainWindow(QMainWindow):
                 'initiative': self.render_initiative,
                 'late_initiative': self.render_initiative,
                 'ties': self.render_ties,
+                'tie_results': self.render_tie_results,
                 'combat': self.render_combat,
                 'finished': self.render_finished,
             }.get(self.battle_stage, self.render_battle_home)()
@@ -802,9 +1010,14 @@ class MainWindow(QMainWindow):
         search.textChanged.connect(self._search_history)
         top.addWidget(search)
         top.addStretch()
+        completed = [e for e in self.encounters if e.get('status') == 'completed']
+        if completed:
+            clear_button = button('Очистить историю', 'dangerOutline', self.clear_history)
+            clear_button.setObjectName('clearHistoryButton')
+            clear_button.setToolTip('Удалить все завершённые бои, не трогая текущий')
+            top.addWidget(clear_button)
         layout.addLayout(top)
         self._history_cards = []
-        completed = [e for e in self.encounters if e.get('status') == 'completed']
         for e in completed:
             card = QFrame()
             card.setObjectName('panel')
@@ -819,6 +1032,11 @@ class MainWindow(QMainWindow):
             row.addLayout(description, 1)
             row.addWidget(label(f"Раундов: {e.get('current_round',1)}", 'muted'))
             row.addWidget(button('➜', 'plain', partial(self.open_history, e['id'])))
+            remove = button('Удалить', 'dangerOutline',
+                            partial(self.delete_history_battle, e['id']))
+            remove.setObjectName('deleteHistoryBattle')
+            remove.setToolTip('Безвозвратно удалить эту запись из истории')
+            row.addWidget(remove)
             layout.addWidget(card)
             self._history_cards.append((e['title'], card))
         if not completed:
@@ -843,8 +1061,17 @@ class MainWindow(QMainWindow):
             self.render_history()
             return
         page, layout = page_column(margins=(65, 58, 65, 36), spacing=30)
-        layout.addLayout(header('История', lambda: self._back_history(),
-                                button('Экспорт JSON', 'outline', partial(self.export_history, e['id']))))
+        actions = QWidget()
+        action_row = QHBoxLayout(actions)
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(9)
+        action_row.addWidget(button('Экспорт JSON', 'outline',
+                                    partial(self.export_history, e['id'])))
+        remove = button('Удалить', 'dangerOutline',
+                        partial(self.delete_history_battle, e['id']))
+        remove.setObjectName('deleteHistoryBattleDetails')
+        action_row.addWidget(remove)
+        layout.addLayout(header('История', lambda: self._back_history(), actions))
         layout.addWidget(label('⚔  ' + e['title'], 'sectionTitle'))
         layout.addWidget(label(f"Создан: {format_history_datetime(e.get('created_at'))}", 'muted'))
         layout.addWidget(label(f"Завершён: {format_history_datetime(e.get('finished_at'))}    ·    Раундов: {e.get('current_round', 1)}", 'muted'))
@@ -880,6 +1107,48 @@ class MainWindow(QMainWindow):
         self.history_id = None
         self.render_history()
 
+    def delete_history_battle(self, encounter_id):
+        record = next((e for e in self.encounters
+                       if str(e.get('id')) == str(encounter_id)
+                       and e.get('status') == 'completed'), None)
+        if record is None:
+            return
+        if not destructive_confirm(
+            self, 'Удалить бой из истории?',
+            f"Бой «{record.get('title', 'Без названия')}» будет удалён безвозвратно. "
+            'Библиотека персонажей и NPC сохранится.', 'Удалить бой'
+        ):
+            return
+
+        def removed(_):
+            self.encounters = [e for e in self.encounters
+                               if str(e.get('id')) != str(encounter_id)]
+            if self.history_id == encounter_id:
+                self.history_id = None
+            self.render_history()
+
+        self.perform(lambda: self.api.delete_encounter(encounter_id), removed)
+
+    def clear_history(self):
+        completed = [e for e in self.encounters if e.get('status') == 'completed']
+        if not completed:
+            return
+        count = len(completed)
+        if not destructive_confirm(
+            self, 'Очистить всю историю?',
+            f'Будут безвозвратно удалены {count} завершённых боёв. '
+            'Незавершённые бои и библиотека не затрагиваются.', 'Очистить историю'
+        ):
+            return
+
+        def removed(_):
+            self.encounters = [e for e in self.encounters
+                               if e.get('status') != 'completed']
+            self.history_id = None
+            self.render_history()
+
+        self.perform(self.api.clear_history, removed)
+
     def export_history(self, encounter_id):
         def saved(data):
             path, _ = QFileDialog.getSaveFileName(self, 'Сохранить историю боя',
@@ -902,28 +1171,72 @@ class MainWindow(QMainWindow):
         image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         centered(layout, image)
         centered(layout, label('Битва', 'heroTitle'))
-        hint = label('Начните новое сражение или загрузите\nсовершённое из истории', wrap=True)
+        ongoing = next((e for e in self.encounters if e.get('status') == 'in_progress'), None)
+        if ongoing:
+            hint_text = 'Продолжите незавершённый бой или начните новое сражение'
+        else:
+            hint_text = 'Начните новое сражение и управляйте порядком ходов'
+        hint = label(hint_text, wrap=True)
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         centered(layout, hint)
         layout.addSpacing(38)
         start = button('Начать бой', 'gold', self.start_selection)
-        start.setFixedWidth(240)
+        start.setObjectName('battleHomeStart')
+        start.setFixedWidth(280)
         centered(layout, start)
-        history = button('Открыть из истории', 'outline', partial(self.show_tab, 'history'))
-        history.setFixedWidth(240)
-        centered(layout, history)
-        ongoing = next((e for e in self.encounters if e.get('status') == 'in_progress'), None)
+        # История уже доступна в постоянной боковой панели.  Вторая кнопка
+        # здесь только переключала вкладку, не открывая конкретный бой.
         if ongoing:
-            resume = button('Продолжить текущий бой', 'teal', partial(self.resume_encounter, ongoing))
+            resume = button('Продолжить текущий бой', 'outline', partial(self.resume_encounter, ongoing))
+            resume.setObjectName('battleHomeResume')
+            resume.setFixedWidth(280)
             centered(layout, resume)
         layout.addStretch(2)
         self.show_page(page)
 
     def start_selection(self):
+        # The real 'Start battle' action is on the home screen. Do not silently
+        # drop a stored in-progress encounter, even across app restarts.
+        if self._busy:
+            return
+        if self.battle_stage == 'home':
+            active = (self.current if self.current and
+                      self.current.get('status') == 'in_progress' else None)
+            if active is None:
+                active = next((e for e in self.encounters
+                               if e.get('status') == 'in_progress'), None)
+            if active is not None:
+                dialog = ActiveBattleChoiceDialog(self, active)
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    return
+                if dialog.choice == 'continue':
+                    # Reload to avoid restoring an old in-memory round.
+                    self.perform(lambda: self.api.encounter(active['id']),
+                                 self.resume_encounter)
+                    return
+                if dialog.choice != 'discard':
+                    return
+                eid = active['id']
+
+                def discarded(_):
+                    self.encounters = [e for e in self.encounters
+                                       if e.get('id') != eid]
+                    if self.current and self.current.get('id') == eid:
+                        self.current = None
+                    self._begin_selection()
+
+                # Only discard after explicit consent, and enter selection
+                # only after the backend confirms deletion.
+                self.perform(lambda: self.api.delete_encounter(eid), discarded)
+                return
+        self._begin_selection()
+
+    def _begin_selection(self):
         self.selected.clear()
         self.npc_counts.clear()
         self.rolls.clear()
         self.tie_rolls.clear()
+        self.tie_result_groups.clear()
         self.current = None
         self.focus_id = None
         self.battle_stage = 'select'
@@ -1007,8 +1320,12 @@ class MainWindow(QMainWindow):
             return
         while rows.count():
             child = rows.takeAt(0)
-            if child.widget() is not None:
-                child.widget().deleteLater()
+            old_widget = child.widget()
+            if old_widget is not None:
+                # Detach immediately so stale summary rows are not searchable or
+                # clickable before Qt processes deferred widget destruction.
+                old_widget.setParent(None)
+                old_widget.deleteLater()
         selected = self._selected_templates()
         total = sum(quantity for _, _, quantity in selected)
         if self._selection_summary_label is not None:
@@ -1019,10 +1336,10 @@ class MainWindow(QMainWindow):
             rows.addWidget(label('Пока никого не выбрали', 'muted'))
         for kind, item, quantity in selected:
             key = self._key(kind, item)
-            entry = QWidget()
+            entry = QFrame()
             line = QHBoxLayout(entry)
-            line.setContentsMargins(0, 5, 0, 5)
-            line.setSpacing(6)
+            line.setContentsMargins(10, 7, 10, 7)
+            line.setSpacing(8)
             text = item['name'] + (f' × {quantity}' if kind == 'npc' and quantity > 1 else '')
             title = label(text)
             title.setToolTip(text)
@@ -1031,83 +1348,120 @@ class MainWindow(QMainWindow):
             remove.setObjectName('removeSelectedParticipant')
             remove.setToolTip(f'Убрать: {item["name"]}')
             line.addWidget(remove)
+            entry.setObjectName('selectionSummaryItem')
             rows.addWidget(entry)
-            rows.addWidget(horizontal_line())
 
     def render_selection(self):
+        """Two readable groups with compact selection and summary cards."""
         late = self.battle_stage == 'late_select'
-        page, layout = page_column(margins=(50, 65, 52, 40), spacing=24)
+        page, layout = page_column(margins=(32, 24, 32, 25), spacing=15)
         layout.addLayout(header('Добавление в текущий бой' if late else 'Выбор участников',
                                 self._cancel_late_add if late else self._to_battle_home))
         if late:
             layout.addWidget(label(
-                'Выберите подкрепление. Новые участники появятся сразу, но начнут ходить '
-                'только со следующего раунда.', 'muted', True))
-        body = QVBoxLayout() if self.width() < 1040 else QHBoxLayout()
-        body.setSpacing(30)
-        left = QVBoxLayout()
+                'Выберите подкрепление: новые участники начнут ходить со следующего раунда.',
+                'muted', True))
+
+        body = QHBoxLayout()
+        body.setSpacing(18)
+        available_panel = QFrame()
+        available_panel.setObjectName('selectionAvailablePanel')
+        left = QVBoxLayout(available_panel)
+        left.setContentsMargins(16, 16, 16, 16)
+        left.setSpacing(14)
         filter_box = QLineEdit()
+        filter_box.setObjectName('selectionSearch')
         filter_box.setPlaceholderText('⌕  Поиск по имени')
         left.addWidget(filter_box)
-        choices = QVBoxLayout()
-        choices.setSpacing(0)
+
         self._selection_npc_spins = {}
         self._selection_player_checks = {}
-        for kind, item in self._all_templates():
-            row = QFrame()
-            row.setStyleSheet('border-bottom: 1px solid #DFC486; background: transparent;')
-            r = QHBoxLayout(row)
-            r.setContentsMargins(6, 12, 6, 12)
-            key = self._key(kind, item)
-            if kind == 'player':
-                check = QCheckBox()
-                check.setChecked(key in self.selected)
-                check.toggled.connect(partial(self._selection_changed, key))
-                check.setToolTip('Добавить игрока в бой')
-                self._selection_player_checks[key] = check
-                r.addWidget(check)
-            col = QVBoxLayout()
-            col.addWidget(label(item['name']))
-            sub = label(f"{'Игрок' if kind == 'player' else 'NPC'} · Мод. {int(item.get('initiative_modifier',0)):+d} · {item.get('max_hp')} HP", 'muted')
-            col.addWidget(sub)
-            r.addLayout(col, 1)
-            if kind == 'npc':
-                quantity_field, quantity = number_stepper(
-                    0, 99, self.npc_counts.get(key, 1) if key in self.selected else 0,
-                    object_name='npcQuantity', suffix=' шт.', spin_width=79)
-                quantity.setToolTip('Количество одинаковых NPC в этом бою. 0 — не выбран.')
-                quantity.valueChanged.connect(partial(self._npc_quantity_changed, key))
-                self._selection_npc_spins[key] = quantity
-                r.addWidget(quantity_field)
-            choices.addWidget(row)
-            row.setProperty('name', item['name'])
-        if not choices.count():
-            choices.addWidget(label('Сначала добавьте персонажей в Библиотеке.', 'muted', True))
-        left.addLayout(choices)
-        left.addStretch()
+        searchable = []
+        groups = []
+        templates = self._all_templates()
+        for kind, group_title in (('player', 'Персонажи'), ('npc', 'NPC')):
+            group = QFrame()
+            group.setObjectName('selectionGroup')
+            column = QVBoxLayout(group)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(7)
+            group_header = label(group_title, 'sectionTitle')
+            group_header.setObjectName('selectionGroupTitle')
+            column.addWidget(group_header)
+            members = [item for entry_kind, item in templates if entry_kind == kind]
+            for item in members:
+                row = QFrame()
+                row.setObjectName('selectionItem')
+                row.setProperty('name', item['name'])
+                r = QHBoxLayout(row)
+                r.setContentsMargins(12, 8, 12, 8)
+                r.setSpacing(10)
+                key = self._key(kind, item)
+                if kind == 'player':
+                    check = QCheckBox()
+                    check.setChecked(key in self.selected)
+                    check.toggled.connect(partial(self._selection_changed, key))
+                    check.setToolTip('Добавить игрока в бой')
+                    self._selection_player_checks[key] = check
+                    r.addWidget(check)
+                col = QVBoxLayout()
+                col.setSpacing(2)
+                name = label(item['name'])
+                name.setObjectName('selectionItemName')
+                col.addWidget(name)
+                sub = label(
+                    f"{'Игрок' if kind == 'player' else 'NPC'} · "
+                    f"Мод. {int(item.get('initiative_modifier', 0)):+d} · {item.get('max_hp')} HP",
+                    'muted')
+                col.addWidget(sub)
+                r.addLayout(col, 1)
+                if kind == 'npc':
+                    quantity_field, quantity = number_stepper(
+                        0, 99, self.npc_counts.get(key, 1) if key in self.selected else 0,
+                        object_name='npcQuantity', suffix=' шт.', spin_width=79)
+                    quantity.setToolTip('Количество одинаковых NPC в этом бою. 0 — не выбран.')
+                    quantity.valueChanged.connect(partial(self._npc_quantity_changed, key))
+                    self._selection_npc_spins[key] = quantity
+                    r.addWidget(quantity_field)
+                column.addWidget(row)
+                searchable.append((group, row, item['name'].casefold()))
+            if not members:
+                column.addWidget(label(
+                    'В этой категории пока никого нет.' if kind == 'player'
+                    else 'Добавьте NPC в Библиотеке.', 'muted'))
+            left.addWidget(group)
+            groups.append((group, members))
+        if not templates:
+            left.addWidget(label('Сначала добавьте участников в Библиотеке.', 'muted'))
 
-        def search_rows(value):
-            for i in range(choices.count()):
-                widget = choices.itemAt(i).widget()
-                if widget and widget.property('name'):
-                    widget.setVisible(value.casefold() in widget.property('name').casefold())
+        def search_rows(text):
+            needle = text.casefold().strip()
+            for _group, row, name in searchable:
+                row.setVisible(needle in name)
+            for group, members in groups:
+                group.setVisible(not needle or any(
+                    needle in item['name'].casefold() for item in members))
         filter_box.textChanged.connect(search_rows)
 
-        right = QVBoxLayout()
+        summary_panel = QFrame()
+        summary_panel.setObjectName('selectionSummaryPanel')
+        right = QVBoxLayout(summary_panel)
+        right.setContentsMargins(16, 16, 16, 16)
+        right.setSpacing(10)
         self._selection_summary_label = label('', 'sectionTitle')
         self._selection_summary_label.setObjectName('selectedParticipantCount')
         right.addWidget(self._selection_summary_label)
         right.addWidget(label('Выбранные участники', 'muted'))
-        right.addWidget(horizontal_line())
         rows_container = QWidget()
         self._selection_rows = QVBoxLayout(rows_container)
         self._selection_rows.setContentsMargins(0, 0, 0, 0)
-        self._selection_rows.setSpacing(2)
+        self._selection_rows.setSpacing(6)
         right.addWidget(rows_container)
         right.addStretch()
-        body.addLayout(left, 3)
-        body.addLayout(right, 2)
-        layout.addLayout(body, 1)
+        body.addWidget(available_panel, 3, Qt.AlignmentFlag.AlignTop)
+        body.addWidget(summary_panel, 2, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(body)
+        layout.addStretch(1)
         footer = QHBoxLayout()
         footer.addStretch()
         self._selection_next_button = button(
@@ -1334,6 +1688,10 @@ class MainWindow(QMainWindow):
         self.perform(work, self._accept_encounter)
 
     def _accept_encounter(self, encounter):
+        self.tie_result_groups = []
+        self.encounters = [encounter] + [
+            e for e in self.encounters if e.get('id') != encounter.get('id')
+        ]
         self.current = encounter
         self.focus_id = encounter.get('active_combatant_id')
         status = encounter.get('status')
@@ -1347,41 +1705,68 @@ class MainWindow(QMainWindow):
         self.render()
 
     def render_ties(self):
-        page, layout = page_column(margins=(65, 62, 65, 42), spacing=30)
-        layout.addLayout(header('Разрешение ничьей', self._show_combat_from_ties))
+        """Resolve each tied initiative in a separate legible card."""
         ties = self.current.get('initiative_ties', []) if self.current else []
         if not ties:
             self.battle_stage = 'combat'
             self.render_combat()
             return
+        page, layout = page_column(margins=(35, 25, 35, 30), spacing=17)
+        layout.addLayout(header('Разрешение ничьей', self._show_combat_from_ties))
+        layout.addWidget(label(
+            'Игроки вводят чистый результат d20 (без модификатора). '
+            'NPC бросят автоматически после нажатия «Выполнить переброс». '
+            'После броска вы увидите числа и новый порядок ходов. '
+            'Повторная ничья потребует ещё одного броска.',
+            'muted', True))
         for group in ties:
-            num = group[0].get('total_initiative') if group[0].get('total_initiative') is not None else '—'
-            warning = label(f'У участников совпала инициатива ({num}). Выполните переброс\nдля определения порядка хода.',
-                            'warning', True)
-            warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(warning)
-            grid = QGridLayout()
-            grid.setVerticalSpacing(15)
-            grid.setColumnStretch(0, 1)
-            for row, member in enumerate(group):
-                grid.addWidget(label(member['name']), row, 0)
-                grid.addWidget(horizontal_line(), row, 1)
+            num = (group[0].get('total_initiative')
+                   if group[0].get('total_initiative') is not None else '—')
+            card = QFrame()
+            card.setObjectName('tieGroupCard')
+            content = QVBoxLayout(card)
+            content.setContentsMargins(19, 16, 19, 18)
+            content.setSpacing(9)
+            title_row = QHBoxLayout()
+            title_row.addWidget(label(f'Ничья по инициативе: {num}', 'sectionTitle'))
+            title_row.addStretch()
+            count = label(f'Участников: {len(group)}', 'muted')
+            count.setObjectName('tieGroupCount')
+            title_row.addWidget(count)
+            content.addLayout(title_row)
+            for member in group:
+                member_row = QFrame()
+                member_row.setObjectName('tieMemberRow')
+                line = QHBoxLayout(member_row)
+                line.setContentsMargins(12, 7, 12, 7)
+                line.setSpacing(11)
+                name = label(member['name'])
+                name.setObjectName('tieMemberName')
+                line.addWidget(name, 1)
                 if member.get('is_npc'):
-                    grid.addWidget(label('Авто d20'), row, 2)
+                    badge = label('Авто d20 · ожидает')
+                    badge.setObjectName('tieAutoBadge')
+                    badge.setToolTip('NPC бросает d20 автоматически')
+                    line.addWidget(badge)
                 else:
                     spin_field, spin = number_stepper(
                         1, 20, self.tie_rolls.get(member['id'], 10),
                         object_name='tieD20', spin_width=67)
                     spin.valueChanged.connect(partial(self._store_tie_roll, member['id']))
-                    grid.addWidget(spin_field, row, 2)
-                    grid.addWidget(button('', 'plain', partial(self._random_roll, spin), 'dice.png', 30), row, 3)
-                grid.addWidget(horizontal_line(), row + 1, 0, 1, 4)
-            layout.addLayout(grid)
+                    line.addWidget(spin_field)
+                    die = button('', 'plain', partial(self._random_roll, spin),
+                                 'dice.png', 30)
+                    die.setToolTip('Случайный бросок d20')
+                    line.addWidget(die)
+                content.addWidget(member_row)
+            layout.addWidget(card)
         layout.addStretch(1)
-        row = QHBoxLayout()
-        row.addStretch()
-        row.addWidget(button('Принять порядок', 'gold', self.resolve_ties))
-        layout.addLayout(row)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        submit = button('Выполнить переброс', 'gold', self.resolve_ties)
+        submit.setObjectName('resolveTiesButton')
+        actions.addWidget(submit)
+        layout.addLayout(actions)
         self.show_page(page)
 
     def _store_tie_roll(self, member_id, roll):
@@ -1394,119 +1779,339 @@ class MainWindow(QMainWindow):
     def resolve_ties(self):
         if not self.current:
             return
-        tie_players = {c['id'] for group in self.current.get('initiative_ties', [])
-                       for c in group if not c.get('is_npc')}
+        ties = self.current.get('initiative_ties', [])
+        tie_players = {c['id'] for group in ties for c in group if not c.get('is_npc')}
         player_rolls = {pid: self.tie_rolls.get(pid, 10) for pid in tie_players}
+        # The response may already contain newly resolved groups and omit them
+        # from initiative_ties, so retain which participants were rerolled.
+        previous_groups = [
+            {'initiative': group[0].get('total_initiative'),
+             'members': [{'id': c['id'], 'name': c['name']} for c in group]}
+            for group in ties if group
+        ]
         eid = self.current['id']
-        self.perform(lambda: self.api.resolve_ties(eid, player_rolls), self._accept_encounter)
+        self.perform(lambda: self.api.resolve_ties(eid, player_rolls),
+                     lambda encounter: self._accept_tie_results(encounter, previous_groups))
+
+    def _accept_tie_results(self, encounter, previous_groups):
+        """Display real Backend dice rolls before continuing the turn order."""
+        self.current = encounter
+        self.focus_id = encounter.get('active_combatant_id')
+        self.tie_rolls = {}
+        combatants = {str(c['id']): c for c in encounter.get('combatants', [])}
+        unresolved_ids = {
+            str(c['id']) for group in encounter.get('initiative_ties', []) for c in group
+        }
+        results = []
+        for group in previous_groups:
+            members = []
+            for member in group['members']:
+                c = combatants.get(str(member['id']), {})
+                members.append({
+                    'id': member['id'],
+                    'name': c.get('name', member['name']),
+                    'roll': c.get('tie_break_roll'),
+                    'turn_order': c.get('turn_order'),
+                    'repeat': str(member['id']) in unresolved_ids,
+                })
+            members.sort(key=lambda c: (c['turn_order'] is None,
+                                        c['turn_order'] if c['turn_order'] is not None else 99999))
+            results.append({'initiative': group['initiative'], 'members': members})
+        self.tie_result_groups = results
+        self.battle_stage = 'tie_results'
+        self.render()
+
+    def render_tie_results(self):
+        """Show actual d20 values and resulting order, including repeat ties."""
+        if not self.current or not self.tie_result_groups:
+            self._continue_after_tie_results()
+            return
+        page, layout = page_column(margins=(35, 25, 35, 30), spacing=17)
+        layout.addLayout(header('Результаты переброса'))
+        layout.addWidget(label(
+            'Каждый результат — чистый d20 без модификатора. '
+            'Исходная инициатива участников остаётся прежней.', 'muted', True))
+        unavailable = False
+        for group in self.tie_result_groups:
+            card = QFrame()
+            card.setObjectName('tieGroupCard')
+            content = QVBoxLayout(card)
+            content.setContentsMargins(19, 16, 19, 18)
+            content.setSpacing(9)
+            title_row = QHBoxLayout()
+            title_row.addWidget(label(f"Инициатива: {group['initiative'] if group['initiative'] is not None else '—'}",
+                                      'sectionTitle'))
+            title_row.addStretch()
+            title_row.addWidget(label('Результаты d20', 'muted'))
+            content.addLayout(title_row)
+            for member in group['members']:
+                line_frame = QFrame()
+                line_frame.setObjectName('tieMemberRow')
+                row = QHBoxLayout(line_frame)
+                row.setContentsMargins(12, 8, 12, 8)
+                row.setSpacing(10)
+                name = label(member['name'])
+                name.setObjectName('tieResultName')
+                row.addWidget(name, 1)
+                roll = member['roll']
+                if roll is None:
+                    unavailable = True
+                value = label(f'd20: {roll}' if roll is not None else 'd20: нет данных')
+                value.setObjectName('tieResultRoll')
+                row.addWidget(value)
+                position = member['turn_order']
+                rank = label(f'Ход №{position}' if position is not None else 'Ожидает')
+                rank.setObjectName('tieResultOrder')
+                row.addWidget(rank)
+                if member['repeat']:
+                    badge = label('Ничья — повторить')
+                    badge.setObjectName('tieRepeatBadge')
+                    row.addWidget(badge)
+                content.addWidget(line_frame)
+            layout.addWidget(card)
+        if unavailable:
+            notice = label(
+                'Backend не передал результаты d20. Обновите Backend, чтобы видеть '
+                'точные числа NPC. Порядок ходов показан по данным сервера.',
+                'warning', True)
+            notice.setObjectName('tieRollsMissingNotice')
+            layout.addWidget(notice)
+        still_tied = bool(self.current.get('initiative_ties'))
+        if still_tied:
+            notice = label('Некоторые участники снова выбросили одинаковое число. '
+                           'Для них нужен ещё один переброс.', 'muted', True)
+            notice.setObjectName('tieStillTiedNotice')
+            layout.addWidget(notice)
+        else:
+            notice = label('Порядок ходов определён. Можно продолжать бой.', 'muted')
+            notice.setObjectName('tieResolvedNotice')
+            layout.addWidget(notice)
+        layout.addStretch(1)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        button_text = ('Повторить бросок для оставшихся ничьих'
+                       if still_tied else 'Перейти к бою')
+        next_button = button(button_text, 'gold', self._continue_after_tie_results)
+        next_button.setObjectName('tieResultsContinue')
+        actions.addWidget(next_button)
+        layout.addLayout(actions)
+        self.show_page(page)
+
+    def _continue_after_tie_results(self):
+        self.tie_result_groups = []
+        self.battle_stage = ('ties' if self.current and self.current.get('initiative_ties')
+                             else 'combat')
+        self.render()
 
     def render_combat(self):
+        """Compact combat view; no decorative separators between every row.
+
+        The footer is outside the scroll area and the viewport position survives
+        selecting a combatant, changing HP, and moving to the next turn.
+        """
         if not self.current:
             self.battle_stage = 'home'
             self.render_battle_home()
             return
         e = self.current
-        page, layout = page_column(margins=(55, 62, 50, 43), spacing=28)
-        round_number = label(f"Раунд {e.get('current_round', 1)}")
-        round_number.setStyleSheet(f'border: 1.5px solid {GOLD}; border-radius: 6px; padding: 6px 18px;')
+        parts = sort_combatants(e)
+        previous_page = self.scroll.widget()
+        keep_scroll = bool(previous_page and previous_page.property('combatPage'))
+
+        page, layout = page_column(margins=(32, 24, 32, 22), spacing=16)
+        page.setProperty('combatPage', True)
+        round_number = label(f"Раунд {e.get('current_round', 1)}", 'combatRoundBadge')
+        round_number.setObjectName('combatRoundBadge')
         layout.addLayout(header('Бой', self._warn_active_battle, round_number))
+
+        top_line = QHBoxLayout()
+        top_line.setSpacing(12)
+        encounter_title = label(e.get('title') or 'Текущее сражение', 'muted', True)
+        encounter_title.setObjectName('combatEncounterTitle')
+        top_line.addWidget(encounter_title, 1)
         if e.get('status') == 'in_progress':
             add_button = button('+ Добавить участников', 'outline', self.open_late_selection)
             add_button.setObjectName('addDuringCombat')
             add_button.setToolTip('Добавить игрока или нескольких NPC со следующего раунда')
-            toolbar = QHBoxLayout()
-            toolbar.addWidget(add_button)
-            toolbar.addStretch()
-            layout.addLayout(toolbar)
-        parts = sort_combatants(e)
+            top_line.addWidget(add_button)
+        layout.addLayout(top_line)
+
+        focused_person = None
         if not parts:
             layout.addWidget(label('В бою пока нет участников.', 'muted'))
         else:
-            if self.focus_id not in [c['id'] for c in parts]:
+            ids = {str(c['id']) for c in parts}
+            if str(self.focus_id) not in ids:
                 self.focus_id = e.get('active_combatant_id') or parts[0]['id']
-            col = QVBoxLayout() if self.width() < 1080 else QHBoxLayout()
-            col.setSpacing(34)
-            table = QFrame()
-            table.setObjectName('panel')
-            table_layout = QVBoxLayout(table)
-            table_layout.setContentsMargins(13, 18, 13, 18)
-            t = QHBoxLayout()
-            for v, w in [('Иниц.', 1), ('Порядок хода', 3), ('HP', 1)]:
-                cell = label(v, 'sectionTitle')
-                t.addWidget(cell, w)
-            table_layout.addLayout(t)
-            table_layout.addWidget(horizontal_line())
+
+            columns = QVBoxLayout() if self.width() < 1130 else QHBoxLayout()
+            columns.setSpacing(18)
+
+            roster = QFrame()
+            roster.setObjectName('combatRoster')
+            roster_layout = QVBoxLayout(roster)
+            roster_layout.setContentsMargins(16, 16, 16, 16)
+            roster_layout.setSpacing(8)
+            roster_title = QHBoxLayout()
+            roster_title.addWidget(label('Порядок ходов', 'sectionTitle'))
+            roster_title.addStretch()
+            roster_count = label(f'Участников: {len(parts)}', 'muted')
+            roster_count.setObjectName('combatantCount')
+            roster_title.addWidget(roster_count)
+            roster_layout.addLayout(roster_title)
+
             for part in parts:
-                row = QFrame()
-                row.setStyleSheet(f"QFrame {{ background: {'#DDEAE9' if part['id'] == e.get('active_combatant_id') else 'transparent'}; border: none; }}")
-                r = QHBoxLayout(row)
-                r.setContentsMargins(2, 8, 2, 8)
-                ini = label(str(part.get('total_initiative') if part.get('total_initiative') is not None else '—'))
-                ini.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                ini.setStyleSheet(f'background: #E6DFD0; border-radius: 12px; padding: 4px;')
-                ini.setFixedWidth(48)
-                r.addWidget(ini, 1)
+                is_active = part['id'] == e.get('active_combatant_id')
                 waiting = part.get('turn_order') is None
+                defeated = bool(part.get('is_defeated'))
+                selected = part['id'] == self.focus_id
+                row = QFrame()
+                row.setObjectName('combatantRow')
+                row.setProperty('active', is_active)
+                row.setProperty('waiting', waiting)
+                row.setProperty('selected', selected)
+                row.setProperty('defeated', defeated)
+                if is_active:
+                    background, border = '#E5F4F1', '#69B9B0'
+                elif selected:
+                    background, border = '#F9F1DF', '#D6B777'
+                else:
+                    background, border = '#F6F8FA', '#E0E5EA'
+                row.setStyleSheet(
+                    'QFrame#combatantRow {'
+                    f'background: {background}; border: 1px solid {border}; '
+                    'border-radius: 8px;}'
+                )
+                line = QHBoxLayout(row)
+                line.setContentsMargins(10, 7, 12, 7)
+                line.setSpacing(12)
+
+                ini = label(str(part.get('total_initiative')
+                                if part.get('total_initiative') is not None else '—'))
+                ini.setObjectName('combatInitiative')
+                ini.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ini.setFixedWidth(40)
+                ini.setStyleSheet('background: #E8DFCF; border-radius: 7px; '
+                                  'padding: 5px 3px; border: none;')
+                line.addWidget(ini)
+
                 displayed_name = part['name']
                 if waiting:
                     displayed_name += '  · со следующего раунда'
-                elif part['id'] == e.get('active_combatant_id'):
+                elif is_active:
                     displayed_name += '  ✦'
                 name = button(displayed_name, 'plain', partial(self._focus, part['id']))
-                if waiting:
-                    name.setToolTip('Ожидает следующего раунда, в текущем раунде не ходит.')
-                name.setStyleSheet('text-align: left; font-size: 19px;')
-                if part.get('is_defeated'):
-                    name.setStyleSheet(f'text-align: left; color: {MUTED}; text-decoration: line-through;')
-                r.addWidget(name, 3)
-                hp = label(f"{part['current_hp']}/{part['max_hp']}")
-                hp.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                r.addWidget(hp, 1)
-                table_layout.addWidget(row)
-                table_layout.addWidget(horizontal_line())
-            table_layout.addStretch()
-            col.addWidget(table, 3)
+                name.setObjectName('combatantSelect')
+                name.setStyleSheet(
+                    'QPushButton#combatantSelect {text-align: left; '
+                    f'font-size: 16px; color: {MUTED if defeated else NAVY}; '
+                    'padding: 5px 0; border: none; background: transparent;}'
+                    f'QPushButton#combatantSelect:hover {{color: {TEAL};}}'
+                )
+                name.setToolTip('Ожидает следующего раунда' if waiting
+                                else ('Повержен' if defeated else 'Выбрать участника'))
+                line.addWidget(name, 1)
 
-            person = next((c for c in parts if c['id'] == self.focus_id), parts[0])
+                hp = label(f"{part['current_hp']}/{part['max_hp']}")
+                hp.setObjectName('combatRowHP')
+                hp.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                hp.setFixedWidth(65)
+                if defeated:
+                    hp.setStyleSheet(f'color: {RED};')
+                line.addWidget(hp)
+                if e.get('status') == 'in_progress':
+                    remove = button('×', 'plain',
+                                    partial(self.remove_battle_participant, part['id']))
+                    remove.setObjectName('removeBattleParticipant')
+                    remove.setFixedWidth(35)
+                    remove.setToolTip('Убрать из боя (из библиотеки не удаляется)')
+                    remove.setAccessibleName(f"Убрать из боя: {part['name']}")
+                    line.addWidget(remove)
+                roster_layout.addWidget(row)
+            roster_layout.addStretch()
+            columns.addWidget(roster, 3)
+
+            person = next((p for p in parts if p['id'] == self.focus_id), parts[0])
+            focused_person = person
             detail = QFrame()
-            detail.setObjectName('panel')
+            detail.setObjectName('combatDetail')
             detail.setMinimumWidth(240)
-            d = QVBoxLayout(detail)
-            d.setSpacing(17)
-            d.setContentsMargins(16, 16, 16, 16)
-            who = label(person['name'], 'sectionTitle')
-            who.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            d.addWidget(who)
-            initiative = label(f"Инициатива: {person.get('total_initiative') if person.get('total_initiative') is not None else '—'}", 'muted')
-            initiative.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            d.addWidget(initiative)
-            d.addWidget(horizontal_line())
-            d.addSpacing(28)
+            detail_layout = QVBoxLayout(detail)
+            detail_layout.setContentsMargins(20, 20, 20, 20)
+            detail_layout.setSpacing(13)
+            detail_layout.addWidget(label('Выбранный участник', 'muted'))
+            who = label(person['name'], 'sectionTitle', True)
+            who.setObjectName('combatSelectedName')
+            detail_layout.addWidget(who)
+            initiative = label(
+                f"Инициатива: {person.get('total_initiative') if person.get('total_initiative') is not None else '—'}",
+                'muted')
+            detail_layout.addWidget(initiative)
+            detail_layout.addSpacing(13)
+            health_caption = label('Здоровье', 'muted')
+            detail_layout.addWidget(health_caption)
             health = label(f"{person['current_hp']}/{person['max_hp']}", 'pageTitle')
-            health.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            d.addWidget(health)
+            health.setObjectName('combatDetailHP')
+            detail_layout.addWidget(health)
             bar = QProgressBar()
-            bar.setRange(0, person['max_hp'])
-            bar.setValue(person['current_hp'])
+            bar.setObjectName('combatHpBar')
+            bar.setRange(0, max(1, int(person['max_hp'])))
+            bar.setValue(max(0, int(person['current_hp'])))
             bar.setTextVisible(False)
-            d.addWidget(bar)
-            d.addSpacing(18)
-            actions = QHBoxLayout()
-            actions.addWidget(button('−HP', 'danger', partial(self.change_hp, person['id'], -1)))
-            actions.addWidget(button('+HP', 'teal', partial(self.change_hp, person['id'], 1)))
-            d.addLayout(actions)
+            detail_layout.addWidget(bar)
+            detail_layout.addSpacing(13)
+            detail_layout.addWidget(label('Изменение HP доступно в нижней панели.', 'muted', True))
             if person.get('is_defeated'):
-                d.addWidget(label('Персонаж повержен', 'warning'))
-            d.addStretch()
-            col.addWidget(detail, 2)
-            layout.addLayout(col, 1)
+                detail_layout.addWidget(label('Участник повержен', 'warning'))
+            if person.get('turn_order') is None:
+                detail_layout.addWidget(label('Ходит со следующего раунда', 'muted', True))
+            detail_layout.addStretch(1)
+            columns.addWidget(detail, 2)
+            layout.addLayout(columns)
         layout.addStretch(1)
-        footer = QHBoxLayout()
-        footer.addWidget(button('Завершить бой', 'dangerOutline', self.finish_battle))
-        footer.addStretch()
-        footer.addWidget(button('Следующий ход', 'gold', self.next_turn))
-        layout.addLayout(footer)
-        self.show_page(page)
+
+        self.show_page(page, preserve_scroll=keep_scroll)
+        if e.get('status') == 'in_progress':
+            self.combat_quick.setVisible(focused_person is not None)
+            if focused_person is not None:
+                name = focused_person['name']
+                self.combat_quick_name.setText(name)
+                self.combat_quick_name.setToolTip(name)
+                self.combat_quick_hp.setText(
+                    f"HP: {focused_person['current_hp']}/{focused_person['max_hp']}")
+                self.combat_quick_hp.setToolTip('Здоровье выбранного участника')
+            self.combat_footer_status.setText(
+                f"Раунд {e.get('current_round', 1)} · {len(parts)} участн."
+            )
+            self.combat_next_button.setEnabled(
+                any(p.get('turn_order') is not None and not p.get('is_defeated')
+                    for p in parts)
+            )
+            self.combat_finish_button.setEnabled(True)
+            self.combat_footer.show()
+
+    def remove_battle_participant(self, combatant_id):
+        """Remove exactly one combatant instance; preserve library templates."""
+        encounter = self.current
+        if not encounter or encounter.get('status') != 'in_progress':
+            return
+        member = next((c for c in encounter.get('combatants', [])
+                       if str(c.get('id')) == str(combatant_id)), None)
+        if member is None:
+            return
+        if not destructive_confirm(
+            self, 'Убрать участника из боя?',
+            f"«{member['name']}» будет исключён из текущего боя без урона. "
+            'Персонаж или шаблон NPC останется в библиотеке.', 'Убрать из боя'
+        ):
+            return
+        eid = encounter['id']
+
+        def work():
+            self.api.remove_combatant(eid, combatant_id)
+            return self.api.encounter(eid)
+
+        self.perform(work, self._accept_encounter)
 
     def _warn_active_battle(self):
         QMessageBox.information(self, 'Бой продолжается',
@@ -1555,13 +2160,17 @@ class MainWindow(QMainWindow):
         centered(layout, hint)
         layout.addSpacing(38)
 
-        def go_history():
-            self.tab = 'history'
-            self.history_id = None
-            self._update_nav()
-            self.refresh_data()
-        centered(layout, button('Перейти в историю', 'gold', go_history))
-        centered(layout, button('Начать новый бой', 'outline', self.start_selection))
+        # Use the same tab-navigation path as the sidebar: it also dismisses
+        # the one-time completion screen before opening the history list.
+        go_button = button('Перейти в историю', 'gold',
+                           partial(self.show_tab, 'history'))
+        go_button.setObjectName('finishedToHistory')
+        go_button.setMinimumWidth(220)
+        centered(layout, go_button)
+        new_button = button('Начать новый бой', 'outline', self.start_selection)
+        new_button.setObjectName('finishedNewBattle')
+        new_button.setMinimumWidth(220)
+        centered(layout, new_button)
         layout.addStretch(2)
         self.show_page(page)
 
