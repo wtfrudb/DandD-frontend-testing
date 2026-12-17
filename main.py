@@ -335,7 +335,9 @@ class MainWindow(QMainWindow):
             {
                 'home': self.render_battle_home,
                 'select': self.render_selection,
+                'late_select': self.render_selection,
                 'initiative': self.render_initiative,
+                'late_initiative': self.render_initiative,
                 'ties': self.render_ties,
                 'combat': self.render_combat,
                 'finished': self.render_finished,
@@ -780,7 +782,16 @@ class MainWindow(QMainWindow):
         self.render()
 
     def _all_templates(self):
-        return [('player', c) for c in self.characters] + [('npc', m) for m in self.monsters]
+        players = self.characters
+        if self.battle_stage in ('late_select', 'late_initiative') and self.current:
+            # A player already participating must not be added twice from the library.
+            present_ids = {
+                str(member['character_id'])
+                for member in self.current.get('combatants', [])
+                if member.get('character_id')
+            }
+            players = [c for c in players if str(c['id']) not in present_ids]
+        return [('player', c) for c in players] + [('npc', m) for m in self.monsters]
 
     @staticmethod
     def _key(kind, item):
@@ -869,8 +880,14 @@ class MainWindow(QMainWindow):
             rows.addWidget(horizontal_line())
 
     def render_selection(self):
+        late = self.battle_stage == 'late_select'
         page, layout = page_column(margins=(50, 65, 52, 40), spacing=24)
-        layout.addLayout(header('Выбор участников', self._to_battle_home))
+        layout.addLayout(header('Добавление в текущий бой' if late else 'Выбор участников',
+                                self._cancel_late_add if late else self._to_battle_home))
+        if late:
+            layout.addWidget(label(
+                'Выберите подкрепление. Новые участники появятся сразу, но начнут ходить '
+                'только со следующего раунда.', 'muted', True))
         body = QVBoxLayout() if self.width() < 1040 else QHBoxLayout()
         body.setSpacing(30)
         left = QVBoxLayout()
@@ -941,7 +958,9 @@ class MainWindow(QMainWindow):
         layout.addLayout(body, 1)
         footer = QHBoxLayout()
         footer.addStretch()
-        self._selection_next_button = button('Далее', 'gold', self._to_initiative)
+        self._selection_next_button = button(
+            'Далее: броски d20' if late else 'Далее', 'gold',
+            self._to_late_initiative if late else self._to_initiative)
         self._selection_next_button.setMinimumWidth(200)
         footer.addWidget(self._selection_next_button)
         layout.addLayout(footer)
@@ -952,6 +971,26 @@ class MainWindow(QMainWindow):
         self.battle_stage = 'home'
         self.render()
 
+    def open_late_selection(self):
+        """Start selecting reinforcements without discarding the ongoing encounter."""
+        if not self.current or self.current.get('status') != 'in_progress':
+            return
+        self.selected.clear()
+        self.npc_counts.clear()
+        self.rolls.clear()
+        self.battle_stage = 'late_select'
+        self.render()
+
+    def _cancel_late_add(self):
+        # The active combatant and round live in self.current and stay unchanged.
+        self.battle_stage = 'combat'
+        self.render()
+
+    def _to_late_initiative(self):
+        if self._selected_templates():
+            self.battle_stage = 'late_initiative'
+            self.render()
+
     def _to_initiative(self):
         if not self.selected:
             return
@@ -959,8 +998,10 @@ class MainWindow(QMainWindow):
         self.render()
 
     def render_initiative(self):
+        late = self.battle_stage == 'late_initiative'
         page, layout = page_column(margins=(65, 62, 65, 42), spacing=30)
-        layout.addLayout(header('Ввод инициативы', self._to_selection))
+        layout.addLayout(header('Инициатива подкрепления' if late else 'Ввод инициативы',
+                                self._to_late_selection if late else self._to_selection))
         table = QFrame()
         table.setObjectName('panel')
         table.setMaximumWidth(950)
@@ -998,10 +1039,15 @@ class MainWindow(QMainWindow):
         text = label('Для игроков введите результат броска d20. Для NPC backend выполнит бросок автоматически.',
                      'muted', True)
         layout.addWidget(text)
+        if late:
+            layout.addWidget(label(
+                'Инициатива рассчитывается сейчас, но право хода появится со следующего раунда.',
+                'muted', True))
         layout.addStretch(1)
         row = QHBoxLayout()
         row.addStretch()
-        row.addWidget(button('Сгенерировать порядок', 'gold', self.generate_encounter))
+        row.addWidget(button('Добавить в бой' if late else 'Сгенерировать порядок',
+                             'gold', self.add_late_combatants if late else self.generate_encounter))
         layout.addLayout(row)
         self.show_page(page)
 
@@ -1014,6 +1060,102 @@ class MainWindow(QMainWindow):
     def _to_selection(self):
         self.battle_stage = 'select'
         self.render()
+
+    def _to_late_selection(self):
+        self.battle_stage = 'late_select'
+        self.render()
+
+    @staticmethod
+    def _late_npc_names(template, quantity, combatants):
+        """Unique display names for new copies of one NPC template."""
+        existing_names = {str(c.get('name', '')).casefold() for c in combatants}
+        matching = [c for c in combatants
+                    if str(c.get('monster_template_id')) == str(template['id'])]
+        if not matching and quantity == 1 and template['name'].casefold() not in existing_names:
+            return [None]  # One fresh NPC keeps the original API payload.
+        names = []
+        # Continue numbering from the existing combatants of this template.
+        suffixes = [
+            int(c['name'][len(template['name']) + 1:])
+            for c in matching
+            if str(c.get('name', '')).startswith(template['name'] + ' ')
+            and str(c['name'][len(template['name']) + 1:]).isdigit()
+        ]
+        number = max(len(matching) + 1, max(suffixes, default=0) + 1)
+        while len(names) < quantity:
+            candidate = f"{template['name']} {number}"
+            if candidate.casefold() not in existing_names:
+                names.append(candidate)
+                existing_names.add(candidate.casefold())
+            number += 1
+        return names
+
+    def add_late_combatants(self):
+        """Add selected templates to IN_PROGRESS battle, without rerolling old initiative."""
+        if not self.current or self.current.get('status') != 'in_progress':
+            self._error('Добавление участников доступно только во время активного боя.')
+            return
+        members = self._selected_templates()
+        if not members:
+            return
+        encounter_id = self.current['id']
+        raw_rolls = self.rolls.copy()
+        occupied = list(self.current.get('combatants', []))
+
+        def work():
+            most_recent = None
+            successfully_added = 0
+            try:
+                for kind, item, quantity in members:
+                    if kind == 'player':
+                        most_recent = self.api.add_character(
+                            encounter_id, item['id'], raw_rolls.get(self._key(kind, item), 10))
+                        successfully_added += 1
+                    else:
+                        for custom_name in self._late_npc_names(item, quantity, occupied):
+                            # Keep the existing signature for an unused single template.
+                            if custom_name is None:
+                                most_recent = self.api.add_monster(encounter_id, item['id'])
+                            else:
+                                most_recent = self.api.add_monster(
+                                    encounter_id, item['id'], custom_name=custom_name)
+                            successfully_added += 1
+                            occupied.append({
+                                'name': custom_name or item['name'],
+                                'monster_template_id': item['id'],
+                            })
+            except Exception as exc:
+                if not successfully_added:
+                    raise
+                # Several POSTs can be partially successful. Don't repeat them
+                # blindly; return to the fight and show the partial error.
+                try:
+                    most_recent = self.api.encounter(encounter_id)
+                except Exception:
+                    pass
+                return {'encounter': most_recent, 'added': successfully_added,
+                        'error': str(exc)}
+            # A GET gives the current complete encounter even with multiple POSTs.
+            try:
+                most_recent = self.api.encounter(encounter_id)
+            except Exception:
+                pass  # The last successful POST already has the full updated state.
+            return {'encounter': most_recent, 'added': successfully_added, 'error': None}
+
+        def accepted(result):
+            # Keep the cached list in sync for the "continue battle" button.
+            self.encounters = [
+                result['encounter'] if entry.get('id') == encounter_id else entry
+                for entry in self.encounters
+            ]
+            self._accept_encounter(result['encounter'])
+            if result['error']:
+                QMessageBox.warning(
+                    self, 'Частичное добавление',
+                    f"Добавлено участников: {result['added']}. Остальные не добавлены.\n"
+                    f"Ошибка: {result['error']}\n"
+                    'Проверьте состав боя перед повторной попыткой.')
+        self.perform(work, accepted)
 
     def generate_encounter(self):
         members = self._selected_templates()
@@ -1118,6 +1260,14 @@ class MainWindow(QMainWindow):
         round_number = label(f"Раунд {e.get('current_round', 1)}")
         round_number.setStyleSheet(f'border: 1.5px solid {GOLD}; border-radius: 6px; padding: 6px 18px;')
         layout.addLayout(header('Бой', self._warn_active_battle, round_number))
+        if e.get('status') == 'in_progress':
+            add_button = button('+ Добавить участников', 'outline', self.open_late_selection)
+            add_button.setObjectName('addDuringCombat')
+            add_button.setToolTip('Добавить игрока или нескольких NPC со следующего раунда')
+            toolbar = QHBoxLayout()
+            toolbar.addWidget(add_button)
+            toolbar.addStretch()
+            layout.addLayout(toolbar)
         parts = sort_combatants(e)
         if not parts:
             layout.addWidget(label('В бою пока нет участников.', 'muted'))
@@ -1146,8 +1296,15 @@ class MainWindow(QMainWindow):
                 ini.setStyleSheet(f'background: #E6DFD0; border-radius: 12px; padding: 4px;')
                 ini.setFixedWidth(48)
                 r.addWidget(ini, 1)
-                name = button(part['name'] + ('  ✦' if part['id'] == e.get('active_combatant_id') else ''),
-                              'plain', partial(self._focus, part['id']))
+                waiting = part.get('turn_order') is None
+                displayed_name = part['name']
+                if waiting:
+                    displayed_name += '  · со следующего раунда'
+                elif part['id'] == e.get('active_combatant_id'):
+                    displayed_name += '  ✦'
+                name = button(displayed_name, 'plain', partial(self._focus, part['id']))
+                if waiting:
+                    name.setToolTip('Ожидает следующего раунда, в текущем раунде не ходит.')
                 name.setStyleSheet('text-align: left; font-size: 19px;')
                 if part.get('is_defeated'):
                     name.setStyleSheet(f'text-align: left; color: {MUTED}; text-decoration: line-through;')
