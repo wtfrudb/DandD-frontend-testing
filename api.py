@@ -81,9 +81,12 @@ class ApiClient:
         return self._request('POST', f'/encounters/{encounter_id}/combatants/character',
                              {'character_id': template_id, 'initiative_roll': roll})
 
-    def add_monster(self, encounter_id: str, template_id: str) -> dict:
-        return self._request('POST', f'/encounters/{encounter_id}/combatants/monster',
-                             {'monster_template_id': template_id})
+    def add_monster(self, encounter_id: str, template_id: str,
+                    custom_name: str | None = None) -> dict:
+        payload = {'monster_template_id': template_id}
+        if custom_name is not None:
+            payload['custom_name'] = custom_name
+        return self._request('POST', f'/encounters/{encounter_id}/combatants/monster', payload)
 
     def roll_initiative(self, encounter_id: str) -> dict:
         return self._request('POST', f'/combat/{encounter_id}/roll-initiative')

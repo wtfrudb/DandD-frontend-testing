@@ -192,6 +192,14 @@ class MainWindow(QMainWindow):
         self.encounters = []
         self.current = None
         self.selected = set()
+        # Quantity is stored only for NPC templates from the bestiary.
+        # Each copy becomes its own combatant; the template is not duplicated.
+        self.npc_counts = {}
+        self._selection_npc_spins = {}
+        self._selection_player_checks = {}
+        self._selection_summary_label = None
+        self._selection_rows = None
+        self._selection_next_button = None
         self.rolls = {}
         self.tie_rolls = {}
         self.focus_id = None
@@ -705,6 +713,7 @@ class MainWindow(QMainWindow):
 
     def start_selection(self):
         self.selected.clear()
+        self.npc_counts.clear()
         self.rolls.clear()
         self.tie_rolls.clear()
         self.current = None
@@ -725,12 +734,87 @@ class MainWindow(QMainWindow):
     def _key(kind, item):
         return f"{kind}:{item['id']}"
 
+    def _selected_templates(self):
+        """Return selected (kind, template, quantity); players always have 1."""
+        result = []
+        for kind, item in self._all_templates():
+            key = self._key(kind, item)
+            if key not in self.selected:
+                continue
+            count = self.npc_counts.get(key, 1) if kind == 'npc' else 1
+            if count > 0:
+                result.append((kind, item, count))
+        return result
+
     def _selection_changed(self, key, checked):
+        """Checkbox/removal action; keep NPC spinbox and preview in sync."""
         if checked:
             self.selected.add(key)
         else:
             self.selected.discard(key)
-        QTimer.singleShot(0, self.render_selection)
+        if key.startswith('npc:'):
+            if checked:
+                self.npc_counts[key] = max(1, self.npc_counts.get(key, 0))
+            else:
+                self.npc_counts.pop(key, None)
+            spin = self._selection_npc_spins.get(key)
+            if spin is not None:
+                value = self.npc_counts.get(key, 0)
+                if spin.value() != value:
+                    spin.blockSignals(True)
+                    spin.setValue(value)
+                    spin.blockSignals(False)
+        else:
+            check = self._selection_player_checks.get(key)
+            if check is not None and check.isChecked() != checked:
+                check.blockSignals(True)
+                check.setChecked(checked)
+                check.blockSignals(False)
+        self._update_selection_summary()
+
+    def _npc_quantity_changed(self, key, count):
+        """NPC 0 means unselected, any positive quantity means selected."""
+        if count > 0:
+            self.selected.add(key)
+            self.npc_counts[key] = count
+        else:
+            self.selected.discard(key)
+            self.npc_counts.pop(key, None)
+        self._update_selection_summary()
+
+    def _update_selection_summary(self):
+        # Refresh only the right sidebar, keeping spinbox focus while typing.
+        rows = self._selection_rows
+        if rows is None:
+            return
+        while rows.count():
+            child = rows.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        selected = self._selected_templates()
+        total = sum(quantity for _, _, quantity in selected)
+        if self._selection_summary_label is not None:
+            self._selection_summary_label.setText(f'Выбрано: {total}')
+        if self._selection_next_button is not None:
+            self._selection_next_button.setEnabled(total > 0)
+        if not selected:
+            rows.addWidget(label('Пока никого не выбрали', 'muted'))
+        for kind, item, quantity in selected:
+            key = self._key(kind, item)
+            entry = QWidget()
+            line = QHBoxLayout(entry)
+            line.setContentsMargins(0, 5, 0, 5)
+            line.setSpacing(6)
+            text = item['name'] + (f' × {quantity}' if kind == 'npc' and quantity > 1 else '')
+            title = label(text)
+            title.setToolTip(text)
+            line.addWidget(title, 1)
+            remove = button('×', 'plain', partial(self._selection_changed, key, False))
+            remove.setObjectName('removeSelectedParticipant')
+            remove.setToolTip(f'Убрать: {item["name"]}')
+            line.addWidget(remove)
+            rows.addWidget(entry)
+            rows.addWidget(horizontal_line())
 
     def render_selection(self):
         page, layout = page_column(margins=(50, 65, 52, 40), spacing=24)
@@ -743,21 +827,37 @@ class MainWindow(QMainWindow):
         left.addWidget(filter_box)
         choices = QVBoxLayout()
         choices.setSpacing(0)
+        self._selection_npc_spins = {}
+        self._selection_player_checks = {}
         for kind, item in self._all_templates():
             row = QFrame()
-            row.setStyleSheet(f'border-bottom: 1px solid #DFC486; background: transparent;')
+            row.setStyleSheet('border-bottom: 1px solid #DFC486; background: transparent;')
             r = QHBoxLayout(row)
             r.setContentsMargins(6, 12, 6, 12)
-            check = QCheckBox()
             key = self._key(kind, item)
-            check.setChecked(key in self.selected)
-            check.toggled.connect(partial(self._selection_changed, key))
-            r.addWidget(check)
+            if kind == 'player':
+                check = QCheckBox()
+                check.setChecked(key in self.selected)
+                check.toggled.connect(partial(self._selection_changed, key))
+                check.setToolTip('Добавить игрока в бой')
+                self._selection_player_checks[key] = check
+                r.addWidget(check)
             col = QVBoxLayout()
             col.addWidget(label(item['name']))
             sub = label(f"{'Игрок' if kind == 'player' else 'NPC'} · Мод. {int(item.get('initiative_modifier',0)):+d} · {item.get('max_hp')} HP", 'muted')
             col.addWidget(sub)
             r.addLayout(col, 1)
+            if kind == 'npc':
+                quantity = QSpinBox()
+                quantity.setObjectName('npcQuantity')
+                quantity.setRange(0, 99)
+                quantity.setSuffix(' шт.')
+                quantity.setToolTip('Количество одинаковых NPC в этом бою. 0 — не выбран.')
+                quantity.setValue(self.npc_counts.get(key, 1) if key in self.selected else 0)
+                quantity.setFixedWidth(103)
+                quantity.valueChanged.connect(partial(self._npc_quantity_changed, key))
+                self._selection_npc_spins[key] = quantity
+                r.addWidget(quantity)
             choices.addWidget(row)
             row.setProperty('name', item['name'])
         if not choices.count():
@@ -773,30 +873,28 @@ class MainWindow(QMainWindow):
         filter_box.textChanged.connect(search_rows)
 
         right = QVBoxLayout()
-        right.addWidget(label(f'Выбрано: {len(self.selected)}', 'sectionTitle'))
+        self._selection_summary_label = label('', 'sectionTitle')
+        self._selection_summary_label.setObjectName('selectedParticipantCount')
+        right.addWidget(self._selection_summary_label)
         right.addWidget(label('Выбранные участники', 'muted'))
         right.addWidget(horizontal_line())
-        for kind, item in self._all_templates():
-            key = self._key(kind, item)
-            if key in self.selected:
-                row = QHBoxLayout()
-                row.addWidget(label(item['name']))
-                row.addStretch()
-                row.addWidget(button('×', 'plain', partial(self._selection_changed, key, False)))
-                right.addLayout(row)
-                right.addWidget(horizontal_line())
+        rows_container = QWidget()
+        self._selection_rows = QVBoxLayout(rows_container)
+        self._selection_rows.setContentsMargins(0, 0, 0, 0)
+        self._selection_rows.setSpacing(2)
+        right.addWidget(rows_container)
         right.addStretch()
         body.addLayout(left, 3)
         body.addLayout(right, 2)
         layout.addLayout(body, 1)
         footer = QHBoxLayout()
         footer.addStretch()
-        nxt = button('Далее', 'gold', self._to_initiative)
-        nxt.setMinimumWidth(200)
-        nxt.setEnabled(bool(self.selected))
-        footer.addWidget(nxt)
+        self._selection_next_button = button('Далее', 'gold', self._to_initiative)
+        self._selection_next_button.setMinimumWidth(200)
+        footer.addWidget(self._selection_next_button)
         layout.addLayout(footer)
         self.show_page(page)
+        self._update_selection_summary()
 
     def _to_battle_home(self):
         self.battle_stage = 'home'
@@ -822,11 +920,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(label('Инициатива (d20)', 'sectionTitle'), 0, 1)
         grid.addWidget(horizontal_line(), 1, 0, 1, 3)
         index = 2
-        for kind, item in self._all_templates():
+        for kind, item, quantity in self._selected_templates():
             key = self._key(kind, item)
-            if key not in self.selected:
-                continue
-            grid.addWidget(label(item['name']), index, 0)
+            display_name = item['name'] + (f' × {quantity}' if kind == 'npc' and quantity > 1 else '')
+            grid.addWidget(label(display_name), index, 0)
             if kind == 'player':
                 spin = QSpinBox()
                 spin.setRange(1, 20)
@@ -867,8 +964,7 @@ class MainWindow(QMainWindow):
         self.render()
 
     def generate_encounter(self):
-        members = [(kind, item) for kind, item in self._all_templates()
-                   if self._key(kind, item) in self.selected]
+        members = self._selected_templates()
         if not members:
             return
         name = 'Битва ' + datetime.now().strftime('%d.%m.%Y %H:%M')
@@ -877,11 +973,18 @@ class MainWindow(QMainWindow):
         def work():
             e = self.api.create_encounter(name)
             eid = e['id']
-            for kind, item in members:
+            for kind, item, quantity in members:
                 if kind == 'player':
                     self.api.add_character(eid, item['id'], rolls.get(self._key(kind, item), 10))
-                else:
+                elif quantity == 1:
+                    # Preserve the old API payload for a single monster.
                     self.api.add_monster(eid, item['id'])
+                else:
+                    # Backend creates a fresh combatant for each call: unique
+                    # HP, initiative and identifier, but one library template.
+                    for number in range(1, quantity + 1):
+                        self.api.add_monster(eid, item['id'],
+                                             custom_name=f"{item['name']} {number}")
             return self.api.roll_initiative(eid)
 
         self.perform(work, self._accept_encounter)
