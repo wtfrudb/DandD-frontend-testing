@@ -1,0 +1,1023 @@
+"""D&D Combat Assistant — PySide6 desktop frontend.
+Run: python main.py [--api-url http://127.0.0.1:8000]
+"""
+from __future__ import annotations
+import argparse
+import json
+import random
+import sys
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, QSize, Signal
+from PySide6.QtGui import QIcon, QPixmap, QFont
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QScrollArea, QHBoxLayout,
+    QVBoxLayout, QGridLayout, QLabel, QPushButton, QLineEdit, QSpinBox,
+    QCheckBox, QButtonGroup, QSizePolicy, QProgressBar, QInputDialog,
+    QMessageBox, QFileDialog, QSpacerItem
+)
+from api import ApiClient, ApiError
+from theme import (STYLE, ASSETS, BACKGROUND, GOLD, NAVY, RED, TEAL,
+                   MUTED, LIGHT_GOLD, DARK_GOLD)
+
+
+class WorkerSignals(QObject):
+    success = Signal(object)
+    failure = Signal(str)
+    completed = Signal()
+
+
+class Worker(QRunnable):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+        self.signals = WorkerSignals()
+
+    def run(self):
+        try:
+            self.signals.success.emit(self.fn())
+        except Exception as exc:
+            self.signals.failure.emit(str(exc))
+        finally:
+            self.signals.completed.emit()
+
+
+def icon(name):
+    return QIcon(str(ASSETS / 'icons' / name))
+
+
+def label(text='', style=None, wrap=False):
+    obj = QLabel(str(text))
+    if style:
+        obj.setObjectName(style)
+    obj.setWordWrap(wrap)
+    return obj
+
+
+def button(text, style='gold', on_click=None, image=None, size=22):
+    obj = QPushButton(text)
+    obj.setObjectName(style)
+    obj.setCursor(Qt.CursorShape.PointingHandCursor)
+    if image:
+        obj.setIcon(icon(image))
+        obj.setIconSize(QSize(size, size))
+    if on_click:
+        obj.clicked.connect(on_click)
+    return obj
+
+
+def spacer(height=0):
+    w = QWidget()
+    w.setFixedHeight(height)
+    return w
+
+
+def horizontal_line():
+    w = QFrame()
+    w.setObjectName('rowLine')
+    w.setFixedHeight(1)
+    return w
+
+
+def avatar(width=150, height=150):
+    widget = QLabel()
+    pix = QPixmap(str(ASSETS / 'portrait_placeholder.png'))
+    widget.setPixmap(pix.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation))
+    widget.setFixedSize(width, height)
+    widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    widget.setStyleSheet('border: none; border-radius: 9px; background: #D8D9DB;')
+    return widget
+
+
+def page_column(*, margins=(36, 60, 40, 48), spacing=20):
+    page = QWidget()
+    page.setObjectName('root')
+    outer = QVBoxLayout(page)
+    outer.setContentsMargins(*margins)
+    outer.setSpacing(spacing)
+    return page, outer
+
+
+def header(text, go_back=None, right=None):
+    top = QHBoxLayout()
+    top.setSpacing(18)
+    if go_back:
+        back = button('⟵', 'plain', go_back)
+        back.setFixedWidth(60)
+        top.addWidget(back)
+    top.addWidget(label(text, 'pageTitle'))
+    top.addStretch(1)
+    if right:
+        top.addWidget(right)
+    return top
+
+
+def centered(layout, widget):
+    r = QHBoxLayout()
+    r.addStretch()
+    r.addWidget(widget)
+    r.addStretch()
+    layout.addLayout(r)
+
+
+def format_date(raw):
+    if not raw:
+        return '—'
+    try:
+        return datetime.fromisoformat(raw.replace('Z', '+00:00')).strftime('%d.%m.%Y')
+    except ValueError:
+        return raw[:10]
+
+
+def sort_combatants(encounter):
+    return sorted(encounter.get('combatants', []),
+                  key=lambda c: (c.get('turn_order') is None,
+                                 c.get('turn_order') or 9999,
+                                 c.get('name', '').lower()))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, api_url: str):
+        super().__init__()
+        self.api = ApiClient(api_url)
+        self.pool = QThreadPool.globalInstance()
+        self._workers = set()
+        self.characters = []
+        self.monsters = []
+        self.encounters = []
+        self.current = None
+        self.selected = set()
+        self.rolls = {}
+        self.tie_rolls = {}
+        self.focus_id = None
+        self.battle_stage = 'home'
+        self.tab = 'library'
+        self.library_filter = ''
+        self.history_filter = ''
+        self.edit_type = None
+        self.edit_obj = None
+        self.history_id = None
+        self._cards = []
+        self._grid = None
+        self._load_failed = False
+        self._busy = False
+
+        self.setWindowTitle('D&D Combat Assistant')
+        self.resize(1440, 950)
+        self.setMinimumSize(860, 600)
+        central = QWidget()
+        central.setObjectName('root')
+        self.setCentralWidget(central)
+        base = QHBoxLayout(central)
+        base.setSpacing(0)
+        base.setContentsMargins(0, 0, 0, 0)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName('sidebar')
+        nav = QVBoxLayout(self.sidebar)
+        nav.setContentsMargins(0, 65, 0, 18)
+        nav.setSpacing(20)
+        self.navs = {}
+        for key, text, black, white in (
+            ('library', 'Библиотека', 'book_dark.png', 'book_white.png'),
+            ('battle', 'Битва', 'battle_dark.png', 'battle_white.png'),
+            ('history', 'История', 'history_dark.png', 'history_white.png'),
+        ):
+            entry = button(text, 'navButton', partial(self.show_tab, key))
+            entry.setMinimumHeight(64)
+            entry.setIconSize(QSize(35, 35))
+            entry.setProperty('black', black)
+            entry.setProperty('white', white)
+            self.navs[key] = entry
+            nav.addWidget(entry)
+        nav.addStretch()
+        self.connection = label('Подключаемся…', 'muted', True)
+        self.connection.setStyleSheet('color: #5C522F; font-size: 12px; padding: 10px;')
+        nav.addWidget(self.connection)
+        base.addWidget(self.sidebar)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        base.addWidget(self.scroll, 1)
+        self._update_nav()
+        self.render()
+        self.refresh_data()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sidebar.setFixedWidth(max(170, min(275, round(self.width() * 0.208))))
+        if self.tab == 'library' and self._grid:
+            QTimer.singleShot(0, self.reflow_cards)
+
+    def perform(self, work, on_ok, *, reload=False):
+        if self._busy:
+            return
+        self._busy = True
+        self.scroll.setEnabled(False)
+        self.connection.setText('⏳ Выполняется запрос…')
+        worker = Worker(work)
+        self._workers.add(worker)
+        worker.signals.success.connect(on_ok)
+        worker.signals.failure.connect(self._error)
+
+        def finish():
+            self._workers.discard(worker)
+            self._busy = False
+            self.scroll.setEnabled(True)
+            self.connection.setText('● API: подключено' if not self._load_failed else '○ API: нет соединения')
+        worker.signals.completed.connect(finish)
+        self.pool.start(worker)
+
+    def _error(self, reason):
+        if 'Не удалось связаться с backend' in reason:
+            self._load_failed = True
+        QMessageBox.warning(self, 'Ошибка', reason)
+
+    def refresh_data(self, after=None):
+        def load():
+            return (self.api.characters(), self.api.monsters(), self.api.encounters())
+
+        def receive(items):
+            self.characters, self.monsters, self.encounters = items
+            self._load_failed = False
+            if after:
+                after()
+            else:
+                self.render()
+        self.perform(load, receive)
+
+    def show_tab(self, name):
+        if self._busy:
+            return
+        self.tab = name
+        self.edit_type = None
+        self.edit_obj = None
+        self.history_id = None
+        self._update_nav()
+        self.render()
+        if name == 'history':
+            self.refresh_data()
+
+    def _update_nav(self):
+        for key, obj in self.navs.items():
+            active = key == self.tab
+            obj.setProperty('active', 'true' if active else 'false')
+            obj.setIcon(icon(obj.property('white') if active else obj.property('black')))
+            obj.style().unpolish(obj)
+            obj.style().polish(obj)
+
+    def show_page(self, content):
+        self._grid = None
+        self._cards = []
+        self.scroll.setWidget(content)
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def render(self):
+        if self.tab == 'library':
+            self.render_form() if self.edit_type else self.render_library()
+        elif self.tab == 'history':
+            self.render_history_details() if self.history_id else self.render_history()
+        else:
+            {
+                'home': self.render_battle_home,
+                'select': self.render_selection,
+                'initiative': self.render_initiative,
+                'ties': self.render_ties,
+                'combat': self.render_combat,
+                'finished': self.render_finished,
+            }.get(self.battle_stage, self.render_battle_home)()
+
+    # -------------------- LIBRARY --------------------
+    def library_items(self):
+        items = [('player', c) for c in self.characters]
+        items += [('npc', m) for m in self.monsters]
+        term = self.library_filter.strip().casefold()
+        return [(kind, item) for kind, item in items
+                if term in item.get('name', '').casefold()]
+
+    def render_library(self):
+        page, layout = page_column(margins=(48, 57, 45, 36), spacing=45)
+        top = QHBoxLayout()
+        top.setSpacing(20)
+        search = QLineEdit(self.library_filter)
+        search.setPlaceholderText('⌕  Поиск')
+        search.setMaximumWidth(400)
+        search.textChanged.connect(self._search_library)
+        top.addWidget(search)
+        top.addStretch()
+        top.addWidget(button('＋ Создать', 'plain', self.create_form))
+        layout.addLayout(top)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(36)
+        grid.setVerticalSpacing(55)
+        grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        cards = [self.library_card(t, item) for t, item in self.library_items()]
+        layout.addLayout(grid)
+        if not cards:
+            layout.addWidget(label('Пока нет персонажей. Нажми «Создать», чтобы добавить первого.',
+                                   'muted', True))
+        layout.addStretch(1)
+        self.show_page(page)
+        self._grid = grid
+        self._cards = cards
+        self.reflow_cards()
+
+    def _search_library(self, text):
+        self.library_filter = text
+        # Avoid changing the search widget while it is being edited.
+        for index, card in enumerate(self._cards):
+            card.setVisible(self.library_filter.casefold() in card.property('name').casefold())
+        self.reflow_cards()
+
+    def library_card(self, kind, data):
+        box = QFrame()
+        box.setObjectName('card')
+        box.setProperty('name', data['name'])
+        box.setFixedWidth(201)
+        inside = QVBoxLayout(box)
+        inside.setContentsMargins(14, 14, 14, 12)
+        inside.setSpacing(7)
+        inside.addWidget(avatar(169, 160), alignment=Qt.AlignmentFlag.AlignCenter)
+        name = label(data['name'])
+        name.setStyleSheet('font-size: 20px; border: none;')
+        inside.addWidget(name)
+        type_label = 'Персонаж' if kind == 'player' else 'NPC'
+        info = label(f"Мод: {int(data.get('initiative_modifier',0)):+d} · HP: {data.get('max_hp', 0)} · {type_label}", 'muted')
+        info.setStyleSheet(f'font-size: 12px; color: {MUTED}; border: none;')
+        inside.addWidget(info)
+        actions = QHBoxLayout()
+        edit = button('', 'plain', partial(self.open_edit, kind, data), 'pencil.png', 27)
+        delete = button('', 'plain', partial(self.delete_template, kind, data), 'trash.png', 28)
+        actions.addWidget(edit)
+        actions.addStretch()
+        actions.addWidget(delete)
+        inside.addLayout(actions)
+        return box
+
+    def reflow_cards(self):
+        if not self._grid:
+            return
+        visible = [card for card in self._cards if self.library_filter.casefold() in card.property('name').casefold()]
+        while self._grid.count():
+            self._grid.takeAt(0)
+        width = max(210, self.scroll.viewport().width() - 110)
+        cols = max(1, min(5, width // 240))
+        for i, card in enumerate(visible):
+            self._grid.addWidget(card, i // cols, i % cols)
+            card.show()
+        for card in self._cards:
+            if card not in visible:
+                card.hide()
+
+    def create_form(self):
+        self.edit_type = 'player'
+        self.edit_obj = None
+        self.render_form()
+
+    def open_edit(self, kind, data):
+        self.edit_type = kind
+        self.edit_obj = data
+        self.render_form()
+
+    def render_form(self):
+        editing = self.edit_obj is not None
+        title = 'Редактирование' if editing else 'Создание игрока'
+        page, layout = page_column(margins=(65, 90, 50, 40), spacing=40)
+        layout.addLayout(header(title, self._close_form))
+        panel = QFrame()
+        panel.setMaximumWidth(740)
+        form = QGridLayout(panel)
+        form.setContentsMargins(18, 10, 18, 10)
+        form.setHorizontalSpacing(36)
+        form.setVerticalSpacing(20)
+        form.addWidget(label('Тип'), 0, 0)
+        kind_row = QHBoxLayout()
+        kind_player = button('Персонаж', 'gold', partial(self._choose_kind, 'player'))
+        kind_npc = button('NPC', 'outline', partial(self._choose_kind, 'npc'))
+        self._kind_player, self._kind_npc = kind_player, kind_npc
+        kind_row.addWidget(kind_player)
+        kind_row.addWidget(kind_npc)
+        kind_row.addStretch()
+        form.addLayout(kind_row, 0, 1)
+        name = QLineEdit(self.edit_obj.get('name', '') if editing else '')
+        name.setMaxLength(100)
+        modifier = QSpinBox()
+        modifier.setRange(-99, 99)
+        modifier.setValue(int(self.edit_obj.get('initiative_modifier', 0)) if editing else 0)
+        hp = QSpinBox()
+        hp.setRange(1, 100000)
+        hp.setValue(int(self.edit_obj.get('max_hp', 20)) if editing else 20)
+        for row, (caption, field) in enumerate((('Имя', name), ('Модиф.', modifier), ('Макс. HP', hp)), 1):
+            form.addWidget(label(caption), row, 0)
+            form.addWidget(field, row, 1)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(button('Отмена', 'outline', self._close_form))
+        actions.addWidget(button('Сохранить' if editing else 'Создать', 'gold',
+                                 lambda: self.save_template(name.text(), modifier.value(), hp.value())))
+        form.addLayout(actions, 4, 1)
+        layout.addWidget(panel, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch()
+        self.show_page(page)
+        self._choose_kind(self.edit_type)
+        if editing:
+            kind_player.setEnabled(False)
+            kind_npc.setEnabled(False)
+
+    def _choose_kind(self, kind):
+        self.edit_type = kind
+        self._kind_player.setObjectName('gold' if kind == 'player' else 'outline')
+        self._kind_npc.setObjectName('gold' if kind == 'npc' else 'outline')
+        for w in (self._kind_player, self._kind_npc):
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def _close_form(self):
+        self.edit_type = None
+        self.edit_obj = None
+        self.render_library()
+
+    def save_template(self, name, modifier, hp):
+        name = name.strip()
+        if not name:
+            QMessageBox.information(self, 'Проверь ввод', 'Укажи имя персонажа.')
+            return
+        all_items = self.characters + self.monsters
+        current_id = self.edit_obj.get('id') if self.edit_obj else None
+        if any(c['name'].casefold() == name.casefold() and c['id'] != current_id for c in all_items):
+            QMessageBox.information(self, 'Имя занято', 'Такое имя уже есть в библиотеке.')
+            return
+        kind = self.edit_type
+        payload = {'name': name, 'initiative_modifier': modifier, 'max_hp': hp}
+        old = self.edit_obj
+
+        def save():
+            if old:
+                return (self.api.update_character(old['id'], payload) if kind == 'player'
+                        else self.api.update_monster(old['id'], payload))
+            return (self.api.create_character({**payload, 'type': 'player'}) if kind == 'player'
+                    else self.api.create_monster({**payload, 'type': 'npc'}))
+        self.perform(save, lambda _: self._after_library_change())
+
+    def _after_library_change(self):
+        self.edit_type = None
+        self.edit_obj = None
+        # A refresh runs once the current request's worker completes.
+        QTimer.singleShot(30, self.refresh_data)
+
+    def delete_template(self, kind, data):
+        if QMessageBox.question(self, 'Удалить персонажа', f"Удалить «{data['name']}» из библиотеки?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        def work():
+            return (self.api.delete_character(data['id']) if kind == 'player'
+                    else self.api.delete_monster(data['id']))
+        self.perform(work, lambda _: QTimer.singleShot(30, self.refresh_data))
+
+    # -------------------- HISTORY --------------------
+    def render_history(self):
+        page, layout = page_column(margins=(65, 58, 68, 45), spacing=35)
+        top = QHBoxLayout()
+        search = QLineEdit(self.history_filter)
+        search.setPlaceholderText('⌕  Поиск')
+        search.setMaximumWidth(390)
+        search.textChanged.connect(self._search_history)
+        top.addWidget(search)
+        top.addStretch()
+        layout.addLayout(top)
+        self._history_cards = []
+        completed = [e for e in self.encounters if e.get('status') == 'completed']
+        for e in completed:
+            card = QFrame()
+            card.setObjectName('panel')
+            card.setMaximumWidth(820)
+            row = QHBoxLayout(card)
+            row.setContentsMargins(16, 12, 14, 12)
+            row.addWidget(QLabel('⚔'), 0)
+            description = QVBoxLayout()
+            description.addWidget(label(e['title']))
+            description.addWidget(label(format_date(e.get('finished_at')), 'muted'))
+            row.addLayout(description, 1)
+            row.addWidget(label(f"Раундов: {e.get('current_round',1)}", 'muted'))
+            row.addWidget(button('➜', 'plain', partial(self.open_history, e['id'])))
+            layout.addWidget(card)
+            self._history_cards.append((e['title'], card))
+        if not completed:
+            layout.addWidget(label('Завершённых сражений пока нет.', 'muted'))
+        layout.addStretch()
+        self.show_page(page)
+        self._search_history(self.history_filter)
+
+    def _search_history(self, text):
+        self.history_filter = text
+        for title, card in getattr(self, '_history_cards', []):
+            card.setVisible(text.casefold() in title.casefold())
+
+    def open_history(self, id):
+        self.history_id = id
+        self.render_history_details()
+
+    def render_history_details(self):
+        e = next((e for e in self.encounters if e['id'] == self.history_id), None)
+        if e is None:
+            self.history_id = None
+            self.render_history()
+            return
+        page, layout = page_column(margins=(65, 58, 65, 36), spacing=30)
+        layout.addLayout(header('История', lambda: self._back_history(),
+                                button('Экспорт JSON', 'outline', partial(self.export_history, e['id']))))
+        layout.addWidget(label('⚔  ' + e['title'], 'sectionTitle'))
+        layout.addWidget(label(f"Дата: {format_date(e.get('finished_at'))}    ·    Раундов: {e.get('current_round', 1)}", 'muted'))
+        columns = QHBoxLayout()
+        columns.setSpacing(35)
+        card = QFrame()
+        card.setObjectName('panel')
+        left = QVBoxLayout(card)
+        left.setContentsMargins(15, 15, 15, 15)
+        left.addWidget(label('Участники сражения', 'sectionTitle'))
+        left.addWidget(horizontal_line())
+        for person in sort_combatants(e):
+            left.addWidget(label(f"{'✦' if not person.get('is_npc') else '⚔'}  {person['name']}    {person.get('current_hp',0)}/{person.get('max_hp',0)} HP"))
+            left.addWidget(horizontal_line())
+        left.addStretch()
+        right_card = QFrame()
+        right_card.setObjectName('panel')
+        right = QVBoxLayout(right_card)
+        right.setContentsMargins(15, 15, 15, 15)
+        right.addWidget(label('Порядок ходов (инициатива)', 'sectionTitle'))
+        right.addWidget(horizontal_line())
+        for i, person in enumerate(sort_combatants(e), 1):
+            right.addWidget(label(f"{i}.  {person['name']}       {person.get('total_initiative') if person.get('total_initiative') is not None else '—'}"))
+            right.addWidget(horizontal_line())
+        right.addStretch()
+        columns.addWidget(card, 1)
+        columns.addWidget(right_card, 1)
+        layout.addLayout(columns)
+        layout.addStretch()
+        self.show_page(page)
+
+    def _back_history(self):
+        self.history_id = None
+        self.render_history()
+
+    def export_history(self, encounter_id):
+        def saved(data):
+            path, _ = QFileDialog.getSaveFileName(self, 'Сохранить историю боя',
+                                                  f'бой_{encounter_id[:8]}.json', 'JSON (*.json)')
+            if path:
+                try:
+                    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+                    QMessageBox.information(self, 'Готово', 'История боя сохранена в JSON.')
+                except OSError as exc:
+                    self._error(f'Не удалось записать файл: {exc}')
+        self.perform(lambda: self.api.export_encounter(encounter_id), saved)
+
+    # -------------------- BATTLE --------------------
+    def render_battle_home(self):
+        page, layout = page_column(margins=(40, 65, 40, 40), spacing=14)
+        layout.addStretch(1)
+        image = QLabel()
+        image.setPixmap(QPixmap(str(ASSETS / 'icons' / 'battle_blue.png')).scaled(
+            76, 76, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        centered(layout, image)
+        centered(layout, label('Битва', 'heroTitle'))
+        hint = label('Начните новое сражение или загрузите\nсовершённое из истории', wrap=True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        centered(layout, hint)
+        layout.addSpacing(38)
+        start = button('Начать бой', 'gold', self.start_selection)
+        start.setFixedWidth(240)
+        centered(layout, start)
+        history = button('Открыть из истории', 'outline', partial(self.show_tab, 'history'))
+        history.setFixedWidth(240)
+        centered(layout, history)
+        ongoing = next((e for e in self.encounters if e.get('status') == 'in_progress'), None)
+        if ongoing:
+            resume = button('Продолжить текущий бой', 'teal', partial(self.resume_encounter, ongoing))
+            centered(layout, resume)
+        layout.addStretch(2)
+        self.show_page(page)
+
+    def start_selection(self):
+        self.selected.clear()
+        self.rolls.clear()
+        self.tie_rolls.clear()
+        self.current = None
+        self.focus_id = None
+        self.battle_stage = 'select'
+        self.render()
+
+    def resume_encounter(self, encounter):
+        self.current = encounter
+        self.battle_stage = 'combat'
+        self.focus_id = encounter.get('active_combatant_id')
+        self.render()
+
+    def _all_templates(self):
+        return [('player', c) for c in self.characters] + [('npc', m) for m in self.monsters]
+
+    @staticmethod
+    def _key(kind, item):
+        return f"{kind}:{item['id']}"
+
+    def _selection_changed(self, key, checked):
+        if checked:
+            self.selected.add(key)
+        else:
+            self.selected.discard(key)
+        QTimer.singleShot(0, self.render_selection)
+
+    def render_selection(self):
+        page, layout = page_column(margins=(50, 65, 52, 40), spacing=24)
+        layout.addLayout(header('Выбор участников', self._to_battle_home))
+        body = QVBoxLayout() if self.width() < 1040 else QHBoxLayout()
+        body.setSpacing(30)
+        left = QVBoxLayout()
+        filter_box = QLineEdit()
+        filter_box.setPlaceholderText('⌕  Поиск по имени')
+        left.addWidget(filter_box)
+        choices = QVBoxLayout()
+        choices.setSpacing(0)
+        for kind, item in self._all_templates():
+            row = QFrame()
+            row.setStyleSheet(f'border-bottom: 1px solid #DFC486; background: transparent;')
+            r = QHBoxLayout(row)
+            r.setContentsMargins(6, 12, 6, 12)
+            check = QCheckBox()
+            key = self._key(kind, item)
+            check.setChecked(key in self.selected)
+            check.toggled.connect(partial(self._selection_changed, key))
+            r.addWidget(check)
+            col = QVBoxLayout()
+            col.addWidget(label(item['name']))
+            sub = label(f"{'Игрок' if kind == 'player' else 'NPC'} · Мод. {int(item.get('initiative_modifier',0)):+d} · {item.get('max_hp')} HP", 'muted')
+            col.addWidget(sub)
+            r.addLayout(col, 1)
+            choices.addWidget(row)
+            row.setProperty('name', item['name'])
+        if not choices.count():
+            choices.addWidget(label('Сначала добавьте персонажей в Библиотеке.', 'muted', True))
+        left.addLayout(choices)
+        left.addStretch()
+
+        def search_rows(value):
+            for i in range(choices.count()):
+                widget = choices.itemAt(i).widget()
+                if widget and widget.property('name'):
+                    widget.setVisible(value.casefold() in widget.property('name').casefold())
+        filter_box.textChanged.connect(search_rows)
+
+        right = QVBoxLayout()
+        right.addWidget(label(f'Выбрано: {len(self.selected)}', 'sectionTitle'))
+        right.addWidget(label('Выбранные участники', 'muted'))
+        right.addWidget(horizontal_line())
+        for kind, item in self._all_templates():
+            key = self._key(kind, item)
+            if key in self.selected:
+                row = QHBoxLayout()
+                row.addWidget(label(item['name']))
+                row.addStretch()
+                row.addWidget(button('×', 'plain', partial(self._selection_changed, key, False)))
+                right.addLayout(row)
+                right.addWidget(horizontal_line())
+        right.addStretch()
+        body.addLayout(left, 3)
+        body.addLayout(right, 2)
+        layout.addLayout(body, 1)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        nxt = button('Далее', 'gold', self._to_initiative)
+        nxt.setMinimumWidth(200)
+        nxt.setEnabled(bool(self.selected))
+        footer.addWidget(nxt)
+        layout.addLayout(footer)
+        self.show_page(page)
+
+    def _to_battle_home(self):
+        self.battle_stage = 'home'
+        self.render()
+
+    def _to_initiative(self):
+        if not self.selected:
+            return
+        self.battle_stage = 'initiative'
+        self.render()
+
+    def render_initiative(self):
+        page, layout = page_column(margins=(65, 62, 65, 42), spacing=30)
+        layout.addLayout(header('Ввод инициативы', self._to_selection))
+        table = QFrame()
+        table.setObjectName('panel')
+        table.setMaximumWidth(950)
+        grid = QGridLayout(table)
+        grid.setContentsMargins(18, 10, 18, 14)
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(9)
+        grid.addWidget(label('Участник', 'sectionTitle'), 0, 0)
+        grid.addWidget(label('Инициатива (d20)', 'sectionTitle'), 0, 1)
+        grid.addWidget(horizontal_line(), 1, 0, 1, 3)
+        index = 2
+        for kind, item in self._all_templates():
+            key = self._key(kind, item)
+            if key not in self.selected:
+                continue
+            grid.addWidget(label(item['name']), index, 0)
+            if kind == 'player':
+                spin = QSpinBox()
+                spin.setRange(1, 20)
+                spin.setValue(self.rolls.get(key, 10))
+                spin.setFixedWidth(112)
+                spin.valueChanged.connect(partial(self._player_roll_changed, key))
+                dice = button('', 'plain', partial(self._random_roll, spin), 'dice.png', 31)
+                grid.addWidget(spin, index, 1)
+                grid.addWidget(dice, index, 2)
+            else:
+                grid.addWidget(label('Авто (d20)'), index, 1)
+                die = QLabel()
+                die.setPixmap(QPixmap(str(ASSETS / 'icons/dice.png')).scaled(30, 30,
+                    Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                grid.addWidget(die, index, 2)
+            index += 1
+            grid.addWidget(horizontal_line(), index, 0, 1, 3)
+            index += 1
+        layout.addWidget(table, alignment=Qt.AlignmentFlag.AlignHCenter)
+        text = label('Для игроков введите результат броска d20. Для NPC backend выполнит бросок автоматически.',
+                     'muted', True)
+        layout.addWidget(text)
+        layout.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button('Сгенерировать порядок', 'gold', self.generate_encounter))
+        layout.addLayout(row)
+        self.show_page(page)
+
+    def _player_roll_changed(self, key, value):
+        self.rolls[key] = value
+
+    def _random_roll(self, spin):
+        spin.setValue(random.randint(1, 20))
+
+    def _to_selection(self):
+        self.battle_stage = 'select'
+        self.render()
+
+    def generate_encounter(self):
+        members = [(kind, item) for kind, item in self._all_templates()
+                   if self._key(kind, item) in self.selected]
+        if not members:
+            return
+        name = 'Битва ' + datetime.now().strftime('%d.%m.%Y %H:%M')
+        rolls = self.rolls.copy()
+
+        def work():
+            e = self.api.create_encounter(name)
+            eid = e['id']
+            for kind, item in members:
+                if kind == 'player':
+                    self.api.add_character(eid, item['id'], rolls.get(self._key(kind, item), 10))
+                else:
+                    self.api.add_monster(eid, item['id'])
+            return self.api.roll_initiative(eid)
+
+        self.perform(work, self._accept_encounter)
+
+    def _accept_encounter(self, encounter):
+        self.current = encounter
+        self.focus_id = encounter.get('active_combatant_id')
+        status = encounter.get('status')
+        if status == 'completed':
+            self.battle_stage = 'finished'
+        elif encounter.get('initiative_ties'):
+            self.battle_stage = 'ties'
+            self.tie_rolls = {}
+        else:
+            self.battle_stage = 'combat'
+        self.render()
+
+    def render_ties(self):
+        page, layout = page_column(margins=(65, 62, 65, 42), spacing=30)
+        layout.addLayout(header('Разрешение ничьей', self._show_combat_from_ties))
+        ties = self.current.get('initiative_ties', []) if self.current else []
+        if not ties:
+            self.battle_stage = 'combat'
+            self.render_combat()
+            return
+        for group in ties:
+            num = group[0].get('total_initiative') if group[0].get('total_initiative') is not None else '—'
+            warning = label(f'У участников совпала инициатива ({num}). Выполните переброс\nдля определения порядка хода.',
+                            'warning', True)
+            warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(warning)
+            grid = QGridLayout()
+            grid.setVerticalSpacing(15)
+            grid.setColumnStretch(0, 1)
+            for row, member in enumerate(group):
+                grid.addWidget(label(member['name']), row, 0)
+                grid.addWidget(horizontal_line(), row, 1)
+                if member.get('is_npc'):
+                    grid.addWidget(label('Авто d20'), row, 2)
+                else:
+                    spin = QSpinBox()
+                    spin.setRange(1, 20)
+                    spin.setValue(self.tie_rolls.get(member['id'], 10))
+                    spin.valueChanged.connect(partial(self._store_tie_roll, member['id']))
+                    grid.addWidget(spin, row, 2)
+                    grid.addWidget(button('', 'plain', partial(self._random_roll, spin), 'dice.png', 30), row, 3)
+                grid.addWidget(horizontal_line(), row + 1, 0, 1, 4)
+            layout.addLayout(grid)
+        layout.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button('Принять порядок', 'gold', self.resolve_ties))
+        layout.addLayout(row)
+        self.show_page(page)
+
+    def _store_tie_roll(self, member_id, roll):
+        self.tie_rolls[member_id] = roll
+
+    def _show_combat_from_ties(self):
+        # A tie must be resolved before normal combat continues.
+        QMessageBox.information(self, 'Ничья', 'Сначала завершите переброс, чтобы определить порядок ходов.')
+
+    def resolve_ties(self):
+        if not self.current:
+            return
+        tie_players = {c['id'] for group in self.current.get('initiative_ties', [])
+                       for c in group if not c.get('is_npc')}
+        player_rolls = {pid: self.tie_rolls.get(pid, 10) for pid in tie_players}
+        eid = self.current['id']
+        self.perform(lambda: self.api.resolve_ties(eid, player_rolls), self._accept_encounter)
+
+    def render_combat(self):
+        if not self.current:
+            self.battle_stage = 'home'
+            self.render_battle_home()
+            return
+        e = self.current
+        page, layout = page_column(margins=(55, 62, 50, 43), spacing=28)
+        round_number = label(f"Раунд {e.get('current_round', 1)}")
+        round_number.setStyleSheet(f'border: 1.5px solid {GOLD}; border-radius: 6px; padding: 6px 18px;')
+        layout.addLayout(header('Бой', self._warn_active_battle, round_number))
+        parts = sort_combatants(e)
+        if not parts:
+            layout.addWidget(label('В бою пока нет участников.', 'muted'))
+        else:
+            if self.focus_id not in [c['id'] for c in parts]:
+                self.focus_id = e.get('active_combatant_id') or parts[0]['id']
+            col = QVBoxLayout() if self.width() < 1080 else QHBoxLayout()
+            col.setSpacing(34)
+            table = QFrame()
+            table.setObjectName('panel')
+            table_layout = QVBoxLayout(table)
+            table_layout.setContentsMargins(13, 18, 13, 18)
+            t = QHBoxLayout()
+            for v, w in [('Иниц.', 1), ('Порядок хода', 3), ('HP', 1)]:
+                cell = label(v, 'sectionTitle')
+                t.addWidget(cell, w)
+            table_layout.addLayout(t)
+            table_layout.addWidget(horizontal_line())
+            for part in parts:
+                row = QFrame()
+                row.setStyleSheet(f"QFrame {{ background: {'#DDEAE9' if part['id'] == e.get('active_combatant_id') else 'transparent'}; border: none; }}")
+                r = QHBoxLayout(row)
+                r.setContentsMargins(2, 8, 2, 8)
+                ini = label(str(part.get('total_initiative') if part.get('total_initiative') is not None else '—'))
+                ini.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ini.setStyleSheet(f'background: #E6DFD0; border-radius: 12px; padding: 4px;')
+                ini.setFixedWidth(48)
+                r.addWidget(ini, 1)
+                name = button(part['name'] + ('  ✦' if part['id'] == e.get('active_combatant_id') else ''),
+                              'plain', partial(self._focus, part['id']))
+                name.setStyleSheet('text-align: left; font-size: 19px;')
+                if part.get('is_defeated'):
+                    name.setStyleSheet(f'text-align: left; color: {MUTED}; text-decoration: line-through;')
+                r.addWidget(name, 3)
+                hp = label(f"{part['current_hp']}/{part['max_hp']}")
+                hp.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                r.addWidget(hp, 1)
+                table_layout.addWidget(row)
+                table_layout.addWidget(horizontal_line())
+            table_layout.addStretch()
+            col.addWidget(table, 3)
+
+            person = next((c for c in parts if c['id'] == self.focus_id), parts[0])
+            detail = QFrame()
+            detail.setObjectName('panel')
+            detail.setMinimumWidth(240)
+            d = QVBoxLayout(detail)
+            d.setSpacing(17)
+            d.setContentsMargins(16, 16, 16, 16)
+            who = label(person['name'], 'sectionTitle')
+            who.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            d.addWidget(who)
+            initiative = label(f"Инициатива: {person.get('total_initiative') if person.get('total_initiative') is not None else '—'}", 'muted')
+            initiative.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            d.addWidget(initiative)
+            d.addWidget(horizontal_line())
+            d.addSpacing(28)
+            health = label(f"{person['current_hp']}/{person['max_hp']}", 'pageTitle')
+            health.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            d.addWidget(health)
+            bar = QProgressBar()
+            bar.setRange(0, person['max_hp'])
+            bar.setValue(person['current_hp'])
+            bar.setTextVisible(False)
+            d.addWidget(bar)
+            d.addSpacing(18)
+            actions = QHBoxLayout()
+            actions.addWidget(button('−HP', 'danger', partial(self.change_hp, person['id'], -1)))
+            actions.addWidget(button('+HP', 'teal', partial(self.change_hp, person['id'], 1)))
+            d.addLayout(actions)
+            if person.get('is_defeated'):
+                d.addWidget(label('Персонаж повержен', 'warning'))
+            d.addStretch()
+            col.addWidget(detail, 2)
+            layout.addLayout(col, 1)
+        layout.addStretch(1)
+        footer = QHBoxLayout()
+        footer.addWidget(button('Завершить бой', 'dangerOutline', self.finish_battle))
+        footer.addStretch()
+        footer.addWidget(button('Следующий ход', 'gold', self.next_turn))
+        layout.addLayout(footer)
+        self.show_page(page)
+
+    def _warn_active_battle(self):
+        QMessageBox.information(self, 'Бой продолжается',
+                                'Для возврата к стартовому экрану завершите бой или переключитесь на другую вкладку.')
+
+    def _focus(self, id):
+        self.focus_id = id
+        self.render_combat()
+
+    def change_hp(self, combatant_id, sign):
+        if not self.current:
+            return
+        value, ok = QInputDialog.getInt(self, 'Исцеление' if sign > 0 else 'Урон',
+                                        'На сколько изменить HP?', 1, 1, 100000, 1)
+        if ok:
+            encounter_id = self.current['id']
+            self.perform(lambda: self.api.update_hp(encounter_id, combatant_id, value * sign),
+                         self._accept_encounter)
+
+    def next_turn(self):
+        if not self.current:
+            return
+        eid = self.current['id']
+        self.perform(lambda: self.api.next_turn(eid), self._accept_encounter)
+
+    def finish_battle(self):
+        if not self.current:
+            return
+        answer = QMessageBox.question(
+            self, 'Завершить бой', 'Завершить сражение и сохранить его в историю?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            eid = self.current['id']
+            self.perform(lambda: self.api.finish_encounter(eid), self._accept_encounter)
+
+    def render_finished(self):
+        page, layout = page_column(margins=(45, 65, 45, 40), spacing=14)
+        layout.addStretch()
+        mark = label('✓')
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setStyleSheet(f'font-size: 63px; font-weight: bold; color: {TEAL};')
+        centered(layout, mark)
+        title = label('Бой завершён!', 'pageTitle')
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        centered(layout, title)
+        hint = label('Сражение сохранено в историю.')
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        centered(layout, hint)
+        layout.addSpacing(38)
+
+        def go_history():
+            self.tab = 'history'
+            self.history_id = None
+            self._update_nav()
+            self.refresh_data()
+        centered(layout, button('Перейти в историю', 'gold', go_history))
+        centered(layout, button('Начать новый бой', 'outline', self.start_selection))
+        layout.addStretch(2)
+        self.show_page(page)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='D&D Combat Assistant desktop frontend')
+    parser.add_argument('--api-url', default='http://127.0.0.1:8000', help='Backend base URL')
+    arguments = parser.parse_args()
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName('D&D Combat Assistant')
+    app.setStyleSheet(STYLE)
+    window = MainWindow(arguments.api_url)
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()
